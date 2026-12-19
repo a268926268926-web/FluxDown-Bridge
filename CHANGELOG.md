@@ -2,6 +2,63 @@
 
 All notable changes are documented here.
 
+## [2.0.0] - 2026-12-20
+
+### Interface and navigation
+
+- Rebuild the Android interface as a single Miuix home screen, with the listener
+  status and switch, browser address, access token, local connection check, and
+  recent request and handoff activity together. Move less frequent options into
+  a settings page opened from the top bar.
+- Add an activity history with request and successful-handoff counts. Keep URLs,
+  tokens, cookies, and request bodies out of the history.
+- Group controls for notification visibility and channel style, startup restore,
+  battery restrictions, dynamic color, help, and token reset in focused pages.
+  Keep token reset behind a confirmation.
+- Use the same Miuix Symbol family for copy, show/hide, back, and settings
+  actions. Preserve Miuix colors and dynamic Monet color support.
+- Animate forward navigation and back-stack pops. Edge-aware predictive-back
+  animations follow the user's gesture; a cancelled gesture leaves the current
+  page open, while Home passes back handling to Android.
+
+### Loopback server and protocol
+
+- Replace per-socket blocking reads with event-driven loopback I/O. Keep at most
+  12 requests active and queue at most 50 additional sockets; close excess
+  connections. `/ping` and read-only status requests do not need a download
+  worker, and idle download workers retire after ten seconds.
+- Apply a three-second monotonic deadline while reading active request headers
+  and bodies. Bound headers to 32 KiB and request bodies to 2 MiB; partial reads
+  cannot extend the deadline.
+- Require unsigned decimal `Content-Length`, reject conflicting duplicates,
+  truncated bodies, and invalid lengths before dispatch. Treat JSON `null` in
+  optional fields the same as an omitted field.
+- Validate the complete batch before handing off any item. Report the count
+  actually sent if launch fails or the service stops, and retain the 250 ms
+  interval required by FluxDown's current intake behavior.
+- Strengthen local self-checks: verify the framed `/ping` response before sending
+  the token to `/api/v1/info`; distinguish an unavailable listener, a token
+  mismatch, and an invalid response.
+
+### Service and diagnostics
+
+- Track listener lifecycle and request/handoff results as structured runtime
+  state. Keep the foreground notification available in standard, quiet, or
+  system-hidden modes, and restore only the listener that was enabled before
+  restart.
+- Drain Root command output concurrently, retain at most 64 KiB for display,
+  detect failure markers split across read chunks, and bound process and reader
+  timeouts.
+- Narrow home-screen recomposition so incoming requests update the activity
+  area without rebuilding the full page.
+
+### Compatibility and verification
+
+- Keep Android 8.0–17 (API 26–37), the existing launcher artwork, the loopback
+  address, and the FluxDown handoff scheme.
+- Run 78 JVM tests covering protocol boundaries, batch failures, lifecycle,
+  notification policy, runtime state, navigation routes, and Root output.
+
 ## [1.8.0] - 2026-11-12
 
 ### Changed

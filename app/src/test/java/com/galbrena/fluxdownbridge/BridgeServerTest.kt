@@ -6,6 +6,7 @@ import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
 import java.net.Socket
+import java.util.Collections
 import java.util.concurrent.CopyOnWriteArrayList
 
 class BridgeServerTest {
@@ -108,6 +109,45 @@ class BridgeServerTest {
         val idle = List(8) { Socket("127.0.0.1", server.localPort) }
         try { assertEquals(200, request("/ping").first) }
         finally { idle.forEach { it.close() } }
+    }
+
+    @Test fun excessIdleConnectionsAreRejectedAtTheQueueLimit() {
+        val idle = List(90) { Socket("127.0.0.1", server.localPort).apply { soTimeout = 1_000 } }
+        try {
+            val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(2)
+            while (server.queuedClientCount < 50 && System.nanoTime() < deadline) Thread.sleep(10)
+            assertEquals(50, server.queuedClientCount)
+
+            val rejected = Collections.synchronizedList(mutableListOf<Boolean>())
+            val readers = idle.takeLast(20).map { socket ->
+                Thread {
+                    rejected.add(runCatching { socket.getInputStream().read() == -1 }.getOrDefault(false))
+                }.apply { start() }
+            }
+            readers.forEach { it.join(1_500) }
+            assertTrue("overload read checks should finish", readers.none(Thread::isAlive))
+            assertEquals("every sampled excess connection should close", readers.size, rejected.size)
+            assertTrue("all sampled overload connections should be closed", rejected.all { it })
+        } finally {
+            idle.forEach { runCatching { it.close() } }
+        }
+    }
+
+    @Test fun invalidContentLengthReturnsBadRequestJson() {
+        Socket("127.0.0.1", server.localPort).use { socket ->
+            socket.soTimeout = 4_000
+            val request = listOf(
+                "POST /download HTTP/1.1",
+                "Host: localhost",
+                "Content-Length: invalid",
+                "",
+                "",
+            ).joinToString("\r\n")
+            socket.getOutputStream().write(request.toByteArray(Charsets.US_ASCII))
+            val raw = socket.getInputStream().bufferedReader().readText()
+            assertEquals(400, raw.substringBefore("\r\n").split(" ")[1].toInt())
+            assertTrue(raw.substringAfter("\r\n\r\n").contains("invalid request"))
+        }
     }
 
     @Test fun unauthenticatedDownloadDoesNotLaunch() {

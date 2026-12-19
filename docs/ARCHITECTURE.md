@@ -14,7 +14,7 @@ FluxDown APK remain unchanged.
 
 | Component | Responsibility |
 | --- | --- |
-| `MainActivity` | Material 3 Expressive control surface, token management, notification preference, Root test |
+| `MainActivity` | Miuix home screen, token management, notification preferences, connection checks and recent handoffs |
 | `BridgeService` | Foreground service lifecycle, notification channels, and service restart policy |
 | `BridgeServer` | Loopback HTTP server, token checks, request parsing, CORS, and URI construction |
 | `RootLauncher` | Runs `su -c` commands with a timeout and opens `ExternalDownloadActivity` |
@@ -67,16 +67,19 @@ download remains FluxDown's responsibility.
 1. The user enables the service from the UI.
 2. `BridgeService` calls `startForeground` before accepting traffic.
 3. `BridgeServer` binds to `127.0.0.1:17800`.
-4. A fixed twelve-thread executor handles client connections.
-5. `onDestroy` closes the listening socket and interrupts worker threads.
+4. One blocking selector waits for socket events. At most 12 requests are active;
+   up to 50 additional sockets can wait, including idle browser preconnections.
+   Short replies such as `/ping` need no worker thread. Download validation and
+   launches run off the selector; idle workers retire after ten seconds.
+5. `onDestroy` closes the listening socket, releases clients and interrupts workers.
 6. `START_STICKY` allows Android to recreate the service when appropriate.
 7. A process-local StateFlow publishes listener lifecycle events to the UI; the
    stored enabled preference represents user intent, not proof of a live port.
 8. The service observes access-token preference changes and updates the existing
    server in place. No UI timer or service restart is involved.
-9. A second process-local StateFlow stores only the latest request time and
-   handoff outcome/counts. It contains no request content and resets with the
-   process; the UI updates on events, without a periodic refresh loop.
+9. A second process-local StateFlow stores the last 50 events, latest request
+   and handoff, and cumulative counters. It contains no request content. It
+   resets on explicit clear or process exit; the UI observes changes without polling.
 
 Android still receives the notification required by `startForeground`. On
 Android 13+, denying notification permission hides it from the notification
@@ -105,8 +108,11 @@ the root command.
 - `MessageDigest.isEqual` performs constant-time token comparison.
 - Request headers are limited to 32 KiB and bodies to 2 MiB.
 - Supported schemes are allowlisted.
-- Each socket has a 3-second read timeout; headers and bodies share a buffered input stream.
-- Root process execution is serialized and limited to 20 seconds.
+- Headers and body share a three-second monotonic deadline from the first read.
+  More bytes do not renew it. An idle preconnection has its own three-second limit.
+- FluxDown launch commands are serialized and limited to 20 seconds. The Root
+  self-check uses the same bounded subprocess reader but is an independent UI
+  action.
 - Backups are disabled in the manifest.
 - The foreground notification provides a visible reminder while the server runs.
 

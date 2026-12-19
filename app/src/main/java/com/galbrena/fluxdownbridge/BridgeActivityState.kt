@@ -5,9 +5,21 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
+internal enum class RequestKind { PING, READY, AUTH_FAILED, DOWNLOAD, UNKNOWN }
+
+internal data class BridgeEvent(
+    val atMillis: Long,
+    val request: RequestKind? = null,
+    val result: BridgeDispatchResult? = null,
+)
+
 internal data class BridgeActivitySnapshot(
     val lastRequestAtMillis: Long? = null,
+    val request: RequestKind? = null,
     val lastResult: BridgeDispatchResult? = null,
+    val requestCount: Long = 0,
+    val sentCount: Long = 0,
+    val events: List<BridgeEvent> = emptyList(),
 )
 
 internal data class BridgeDispatchResult(
@@ -17,30 +29,42 @@ internal data class BridgeDispatchResult(
     val total: Int = 0,
 )
 
-internal enum class BridgeDispatchOutcome {
-    SENT,
-    AUTH_FAILED,
-    INVALID_REQUEST,
-    LAUNCH_FAILED,
-}
+internal enum class BridgeDispatchOutcome { SENT, AUTH_FAILED, INVALID_REQUEST, LAUNCH_FAILED }
 
-/** Latest process-local activity only; never retains URLs, tokens or launcher output. */
+/** Bounded process-local history, without URLs, credentials, or launcher output. */
 internal object BridgeActivityState {
     private val mutableSnapshot = MutableStateFlow(BridgeActivitySnapshot())
     val snapshot: StateFlow<BridgeActivitySnapshot> = mutableSnapshot.asStateFlow()
 
-    fun requestReceived() {
-        mutableSnapshot.update { it.copy(lastRequestAtMillis = System.currentTimeMillis()) }
+    fun requestReceived(kind: RequestKind) {
+        mutableSnapshot.update {
+            val time = System.currentTimeMillis()
+            it.copy(
+                requestCount = it.requestCount + 1, request = kind, lastRequestAtMillis = time,
+                events = prependEvent(BridgeEvent(time, request = kind), it.events),
+            )
+        }
     }
 
-    /** SENT means the handoff command succeeded, not that FluxDown created a download. */
     fun dispatchFinished(outcome: BridgeDispatchOutcome, sent: Int = 0, total: Int = 0) {
         mutableSnapshot.update {
-            it.copy(lastResult = BridgeDispatchResult(System.currentTimeMillis(), outcome, sent, total))
+            val result = BridgeDispatchResult(System.currentTimeMillis(), outcome, sent, total)
+            it.copy(
+                sentCount = it.sentCount + sent, lastResult = result,
+                events = prependEvent(BridgeEvent(result.atMillis, result = result), it.events),
+            )
         }
     }
 
     fun reset() {
         mutableSnapshot.value = BridgeActivitySnapshot()
+    }
+
+    private fun prependEvent(event: BridgeEvent, events: List<BridgeEvent>): List<BridgeEvent> {
+        val retainedOldCount = minOf(events.size, 49)
+        return ArrayList<BridgeEvent>(retainedOldCount + 1).apply {
+            add(event)
+            for (index in 0 until retainedOldCount) add(events[index])
+        }
     }
 }

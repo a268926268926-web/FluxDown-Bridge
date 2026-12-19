@@ -16,7 +16,8 @@ http://127.0.0.1:17800
 - The server closes the connection after each response and sends
   `Cache-Control: no-store`.
 - Header blocks are limited to 32 KiB.
-- `Content-Length` is required for request bodies and may not exceed 2 MiB.
+- `Content-Length` is required for request bodies. It must be unsigned decimal,
+  at most 2 MiB. Conflicting lengths return `400` before any handoff.
 - Supported item URL schemes are `http`, `https`, `ftp`, `magnet`, and `ed2k`.
 
 ## `OPTIONS` — CORS preflight
@@ -41,7 +42,7 @@ GET /ping HTTP/1.1
   "success": true,
   "message": "pong",
   "app": "FluxDown Android Bridge",
-  "version": "1.8.0"
+  "version": "2.0.0"
 }
 ```
 
@@ -88,7 +89,7 @@ X-FluxDown-Token: REDACTED
 ```
 
 Only `url` is required. `filename`, `cookies`, `referrer`, and `headers` are
-optional.
+optional. A JSON `null` for an optional field is treated as an omitted field.
 
 Success:
 
@@ -132,10 +133,12 @@ Success:
 ```
 
 All items are validated before the first launch. Invalid input returns `400`
-with `sent: 0`. During actual dispatch, the operation stops at the first Root
-launch failure; responses include `sent`, `total`, and a one-based `failedIndex`
-on failure. The `message` also includes these counts because the current
-extension displays only `success` and `message`.
+with `sent: 0`. When a specific item is invalid, the response includes its
+one-based `failedIndex`; malformed batch JSON or an absent/empty `items` array
+has no item index and omits `failedIndex`. During actual dispatch, the operation
+stops at the first Root launch failure; responses include `sent`, `total`, and a
+one-based `failedIndex` on failure. The `message` also includes these counts
+because the current extension displays only `success` and `message`.
 
 `sent` counts successful activity launch commands, not completed downloads or
 confirmed task creation. A partial failure cannot roll back prior launches;
@@ -170,7 +173,7 @@ Common error messages include:
 - `unsupported URL scheme: <scheme>`
 - `separate audioUrl is not supported by protocol handoff`
 - `items array required`
-- `root launch failed: <sanitized process output>`
+- `root launch failed`
 
 ## Trust boundary
 

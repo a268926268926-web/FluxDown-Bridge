@@ -31,15 +31,13 @@ class BridgeService : Service() {
 
         fun start(context: Context) {
             BridgePrefs.setEnabled(context, true)
-            if (mutableRuntimeState.value != BridgeRuntimeState.Running) {
-                mutableRuntimeState.value = BridgeRuntimeState.Starting
-            }
+            mutableRuntimeState.value = BridgeServicePolicy.stateAfterStartRequest(mutableRuntimeState.value)
             val intent = Intent(context, BridgeService::class.java).setAction(ACTION_START)
             try {
                 context.startForegroundService(intent)
             } catch (error: Exception) {
                 Log.w(TAG, "foreground service failed to start: ${error.javaClass.simpleName}")
-                mutableRuntimeState.value = BridgeRuntimeState.Failed("无法启动服务，请重新打开应用后重试。")
+                mutableRuntimeState.value = BridgeServicePolicy.startFailureState()
             }
         }
 
@@ -51,7 +49,7 @@ class BridgeService : Service() {
         }
 
         fun refreshNotification(context: Context) {
-            if (mutableRuntimeState.value != BridgeRuntimeState.Running) return
+            if (!BridgeServicePolicy.canRefreshNotification(mutableRuntimeState.value)) return
             context.startService(
                 Intent(context, BridgeService::class.java).setAction(ACTION_REFRESH),
             )
@@ -82,25 +80,25 @@ class BridgeService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action ?: ACTION_START) {
+        when (BridgeServicePolicy.commandAction(intent?.action)) {
             ACTION_STOP -> {
                 BridgePrefs.setEnabled(this, false)
                 stopSelf()
-                return START_NOT_STICKY
+                return BridgeServicePolicy.startCommandResult(false)
             }
 
             ACTION_REFRESH -> {
-                if (server != null && BridgePrefs.enabled(this) && refreshForeground()) {
-                    return START_STICKY
-                }
-                stopSelf()
-                return START_NOT_STICKY
+                val refreshed = BridgeServicePolicy.shouldRefreshServer(server != null) {
+                    BridgePrefs.enabled(this)
+                } && refreshForeground()
+                if (!refreshed) stopSelf()
+                return BridgeServicePolicy.startCommandResult(refreshed)
             }
         }
 
-        if (!BridgePrefs.enabled(this) || foregroundFailed) {
+        if (BridgeServicePolicy.shouldStopStartCommand(BridgePrefs.enabled(this), foregroundFailed)) {
             stopSelf()
-            return START_NOT_STICKY
+            return BridgeServicePolicy.startCommandResult(false)
         }
         if (server == null) {
             mutableRuntimeState.value = BridgeRuntimeState.Starting
@@ -120,18 +118,18 @@ class BridgeService : Service() {
                     },
                 )
                 stopSelf()
-                return START_NOT_STICKY
+                return BridgeServicePolicy.startCommandResult(false)
             }
         }
-        return if (refreshForeground()) START_STICKY else START_NOT_STICKY
+        return BridgeServicePolicy.startCommandResult(refreshForeground())
     }
 
     override fun onDestroy() {
         BridgePrefs.prefs(this).unregisterOnSharedPreferenceChangeListener(preferencesListener)
         server?.stop()
         server = null
-        if (mutableRuntimeState.value !is BridgeRuntimeState.Failed || !BridgePrefs.enabled(this)) {
-            mutableRuntimeState.value = BridgeRuntimeState.Stopped
+        mutableRuntimeState.value = BridgeServicePolicy.stateAfterDestroy(mutableRuntimeState.value) {
+            BridgePrefs.enabled(this)
         }
         super.onDestroy()
     }
@@ -140,23 +138,13 @@ class BridgeService : Service() {
 
     private fun createChannels() {
         val manager = getSystemService(NotificationManager::class.java)
-        val standard = NotificationChannel(
-            CHANNEL_STANDARD,
-            getString(R.string.notification_channel),
-            NotificationManager.IMPORTANCE_LOW,
-        ).apply {
-            description = getString(R.string.notification_text)
-        }
-        manager.createNotificationChannel(standard)
-
-        val quiet = NotificationChannel(
-            CHANNEL_QUIET,
-            getString(R.string.notification_channel_quiet),
-            NotificationManager.IMPORTANCE_MIN,
-        ).apply {
-            description = getString(R.string.notification_text)
-        }
-        manager.createNotificationChannel(quiet)
+        val description = getString(R.string.notification_text)
+        fun channel(id: String, title: Int, importance: Int) = NotificationChannel(id, getString(title), importance)
+            .also { it.description = description }
+        manager.createNotificationChannels(listOf(
+            channel(CHANNEL_STANDARD, R.string.notification_channel, NotificationManager.IMPORTANCE_LOW),
+            channel(CHANNEL_QUIET, R.string.notification_channel_quiet, NotificationManager.IMPORTANCE_MIN),
+        ))
     }
 
     private fun buildNotification(): Notification {
@@ -192,7 +180,7 @@ class BridgeService : Service() {
         } catch (error: Exception) {
             Log.w(TAG, "foreground notification failed: ${error.javaClass.simpleName}")
             foregroundFailed = true
-            mutableRuntimeState.value = BridgeRuntimeState.Failed("无法启动前台服务，请检查系统设置后重试。")
+            mutableRuntimeState.value = BridgeServicePolicy.foregroundFailureState()
             stopSelf()
             false
         }
@@ -217,16 +205,11 @@ class BridgeService : Service() {
             .getNotificationChannel(notificationChannelId(this))
             ?.importance
             ?: NotificationManager.IMPORTANCE_NONE
+        val state = "appEnabled=$appEnabled channelImportance=$importance"
         if (!appEnabled || importance == NotificationManager.IMPORTANCE_NONE) {
-            Log.w(
-                TAG,
-                "foreground notification blocked appEnabled=$appEnabled channelImportance=$importance",
-            )
+            Log.w(TAG, "foreground notification blocked $state")
         } else {
-            Log.i(
-                TAG,
-                "foreground notification enabled appEnabled=true channelImportance=$importance",
-            )
+            Log.i(TAG, "foreground notification enabled $state")
         }
     }
 

@@ -10,6 +10,7 @@ internal object BridgePrefs {
     const val PREFS = "fluxdown_bridge"
     const val TOKEN = "token"
     const val ENABLED = "enabled"
+    private const val RESTORE_ON_BOOT = "restore_on_boot"
     const val QUIET_NOTIFICATIONS = "quiet_notifications"
 
     fun prefs(context: Context): SharedPreferences =
@@ -33,6 +34,19 @@ internal object BridgePrefs {
 
     fun setEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit { putBoolean(ENABLED, enabled) }
+    }
+
+    fun dynamicColors(context: Context) = prefs(context).getBoolean("dynamic_colors", true)
+
+    fun setDynamicColors(context: Context, enabled: Boolean) {
+        prefs(context).edit { putBoolean("dynamic_colors", enabled) }
+    }
+
+    fun restoreOnBoot(context: Context): Boolean =
+        prefs(context).getBoolean(RESTORE_ON_BOOT, true)
+
+    fun setRestoreOnBoot(context: Context, value: Boolean) {
+        prefs(context).edit { putBoolean(RESTORE_ON_BOOT, value) }
     }
 
     fun quietNotifications(context: Context): Boolean =
