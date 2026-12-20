@@ -422,7 +422,7 @@ internal class BridgeServer(
         } else null
 
         var sent = 0
-        var failure = "rejected"
+        var failure = "failed"
         try {
             for (protocol in protocols) {
                 if (!running()) break
@@ -434,7 +434,7 @@ internal class BridgeServer(
                 }
                 sent++
                 if (receipt != null) receipts.sent(receipt)
-                failure = "rejected"
+                failure = "failed"
                 // FluxDown 0.5.9 collects successive intents asynchronously.
                 if (sent < total && running()) Thread.sleep(BATCH_DWELL_MS)
             }

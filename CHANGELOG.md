@@ -2,6 +2,19 @@
 
 All notable changes are documented here.
 
+## [Unreleased]
+
+- Return per-item receipts for extension batches and batches of at least 40
+  items. FluxDown extension v0.6.15-rc.1 polls `/download/status` for automatic
+  browser interceptions; the stable v0.6.14 extension does not.
+- Retries with the same asynchronous body reuse its receipt IDs during execution
+  and for one minute after completion.
+- Keep listener checks and receipt queries responsive when all 12 handoff
+  slots are occupied. Limit batches to 1,024 items and refuse new work if no
+  receipt capacity remains.
+- Update the Chinese setup guide for the Miuix home screen, add a six-screen
+  emulator navigation check, and verify signed draft assets before publication.
+
 ## [2.0.0] - 2026-12-20
 
 ### Interface and navigation

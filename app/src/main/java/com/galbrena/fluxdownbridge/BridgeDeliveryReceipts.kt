@@ -25,7 +25,7 @@ internal class BridgeDeliveryReceipts(private val now: () -> Long = System::nano
                 index < sent -> "accepted"
                 finishedAt == null -> "pending"
                 index == sent -> failure ?: "unknown"
-                else -> "rejected" // Never attempted after a prior failure.
+                else -> "failed" // Never attempted after a prior failure.
             }
         }
     }

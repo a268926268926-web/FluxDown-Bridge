@@ -40,9 +40,13 @@ Root 直接启动 FluxDown 的 `ExternalDownloadActivity`。
 | FluxDown Android | 必须包含 `com.fluxdown.app/.ExternalDownloadActivity` |
 | Root | KernelSU、Magisk 或其他可提供 `su -c` 的管理器 |
 | 浏览器 | 能加载 FluxDown 扩展的 Chromium 系浏览器 |
-| 构建 | JDK 21、Android SDK Platform 37.2、Build Tools 37.0.0 |
+| 构建 | JDK 21、Gradle Wrapper 9.9.3、Android SDK Platform 37.2、Build Tools 37.0.0 |
 
 Root 只用于跳过 Chromium 的自定义协议确认页，HTTP 服务和通知逻辑本身不调用 Root。
+
+界面统一固定 Miuix **0.9.5-rc06**（Maven Central 最新预览版；目前没有更新的
+`0.9.5` 正式版）。Compose BOM 为 **2026.12.00**，`org.json:json` 为
+**20260814**，Gradle Wrapper 为 **9.9.3**。
 
 ## 快速开始
 
@@ -54,6 +58,12 @@ Root 只用于跳过 Chromium 的自定义协议确认页，HTTP 服务和通知
 5. 回到首页，在 **浏览器连接** 中分别点 **服务器地址** 和 **访问令牌** 右侧的复制图标。无需先显示令牌。
 6. 在扩展的“远程服务器”设置里粘贴地址 `http://127.0.0.1:17800` 和令牌，投递模式选“仅远程 / Always”，关闭 **FluxDown 自定义协议**。
 7. 打开普通 HTTP/HTTPS 下载链接。在 **最近活动 → 活动记录** 确认是否收到请求，再到 FluxDown 核对任务。
+
+浏览器自动接管的逐项回执轮询需要 FluxDown 扩展
+[**v0.6.15-rc.1**](https://github.com/zerx-lab/FluxDown/releases/tag/v0.6.15-rc.1)
+或更新版。它目前仍是预览版；稳定版 **v0.6.14** 不轮询 Bridge HTTP 回执。
+旧版遇到 40 项以上批次时仍会收到 `202`，但只表示已受理，不会展示最终交接状态。
+手动发送不进入自动拦截的跟踪；如遇超时，先检查 **活动记录** 和 FluxDown 任务，再决定是否重试。
 
 右上角 **设置** 可以管理 **开机恢复**（仅恢复关机前已开启的桥接）、**服务通知**、**电池与后台限制**，以及支持机型上的 **动态取色**。**使用帮助** 包含首次连接和排障说明。只有需要更换凭据时才用 **重置令牌**，之后要重新复制到扩展。
 
@@ -133,7 +143,7 @@ X-FluxDown-Token: <App 中显示的令牌>
 | `POST` | `/download/batch` | 投递多个项目 | 是 |
 | `POST` | `/download/status` | 按 `transactionIds` 查询批量交接回执 | 是 |
 
-> 回执功能在 `v2.0.0` 之后加入。扩展批次或 40 项以上的批次先整体校验，再返回 HTTP `202`，表示**已受理**，不是已发送或已下载。支持回执的客户端可查询每项结果。旧版扩展不显示回执时，请在 Bridge 的活动记录与 FluxDown 任务列表核对，勿在超时后直接整批重试。回执仅保留在本次监听的内存中，重启后不可查。
+> 回执功能在 `v2.0.0` 之后加入。扩展投递或 40 项以上的批次在整体校验后返回 HTTP `202`，表示**已受理**，不是已发送或已下载。支持该接口的扩展可查询每项交接结果；如遇超时，请先检查 **活动记录** 与 FluxDown 任务列表，再决定是否重新投递。回执保留在本次监听的内存中，停止或重启后不可查询。
 
 最小请求示例：
 
@@ -170,7 +180,21 @@ Android 设备上的浏览器和 FluxDown。
 - 无法合并独立 `audioUrl` 音轨，因此该形式会被拒绝。
 - 部分厂商系统会强制停止前台服务，需要关闭电池限制。
 - 浏览器必须能访问同一设备的回环接口；桌面远程浏览器和跨网络命名空间场景不在支持范围。
-- 当前仓库已验证构建和 lint；真实行为仍与 FluxDown 版本、Android、Root 实现和厂商策略有关。
+- 推送到 `main` 与 Pull Request 会自动构建 Debug、Release APK，运行 JVM 全套测试和 Android lint。CI 通过也不等于真机行为已验证；结果仍受 FluxDown、Android 版本、Root 实现及厂商策略影响。
+
+## 长期维护与支持
+
+安全修复范围见 [SECURITY.md](SECURITY.md)：最新发布版和 `main`。项目不承诺固定响应时限。
+可复现的缺陷与兼容问题请发到 [GitHub Issues](https://github.com/a268926268926-web/FluxDown-Bridge/issues)，
+使用问题与长期维护讨论请到 [GitHub Discussions](https://github.com/a268926268926-web/FluxDown-Bridge/discussions)。
+旧版不承诺单独回移补丁。兼容范围以文档注明的 Android 8–17 和 FluxDown 接口为准；
+更高 Android 版本、厂商省电策略需重新验证。
+
+## 捐助
+
+本项目尚未开通已验证的 GitHub Sponsors 或其他收款渠道。不要向第三方账号、
+私信或非仓库列出的链接付款。启用捐助渠道后，会先在 GitHub 仓库资料中公开。
+现阶段可以通过问题报告、测试和小范围补丁协助维护。
 
 ## 常见问题
 

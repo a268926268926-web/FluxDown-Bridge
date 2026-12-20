@@ -22,7 +22,7 @@ root to open FluxDown's `ExternalDownloadActivity` directly.
 
 - Listens only on `127.0.0.1:17800`; it never binds to Wi-Fi or the LAN.
 - Uses a 256-bit random bearer token for authenticated endpoints.
-- Supports single and batch download handoffs, with full-batch validation before launching.
+- Validates each whole batch before launch. Extension uploads and batches of 40 or more receive per-item status receipts, so a browser timeout cannot turn into a blind full-batch retry.
 - Reports actual listener startup, stop, and failure states in the UI without polling.
 - Shows the latest interface request and handoff result from process-local events.
 - Updates access tokens in place without restarting the listener.
@@ -45,11 +45,17 @@ root to open FluxDown's `ExternalDownloadActivity` directly.
 | FluxDown for Android | Must expose `com.fluxdown.app/.ExternalDownloadActivity` |
 | Root | KernelSU, Magisk, or another manager that provides `su -c` |
 | Browser | A Chromium-based browser capable of loading the FluxDown extension |
-| Build tools | JDK 21, Android SDK Platform 37.2, Build Tools 37.0.0 |
+| Build tools | JDK 21, Gradle Wrapper 9.9.3, Android SDK Platform 37.2, Build Tools 37.0.0 |
 
 Root is used only to launch FluxDown's exported intent without Chromium's
 custom-protocol confirmation. The bridge does not request root for its HTTP
 server or notification handling.
+
+The UI pins Miuix **0.9.5-rc06**, the latest Maven Central preview. `miuix-ui`,
+`miuix-icons-symbol-android`, and `miuix-preference` use the same version. The
+repository uses Compose BOM **2026.12.00**, `org.json:json` **20260814**, and
+Gradle Wrapper **9.9.3**. Miuix has no `0.9.5` final build on Maven Central yet;
+this is an intentional release-candidate dependency.
 
 ## Quick start
 
@@ -65,6 +71,14 @@ server or notification handling.
    - Download mode: `Always` or `Remote only`
 7. Turn off the extension's **FluxDown custom protocol** option.
 8. Start a normal HTTP or HTTPS download and confirm that FluxDown opens directly.
+
+For per-item receipt polling of browser-intercepted downloads, use FluxDown
+extension [**v0.6.15-rc.1**](https://github.com/zerx-lab/FluxDown/releases/tag/v0.6.15-rc.1)
+or a newer build. The stable **v0.6.14** extension does not poll the bridge receipt
+API. Older builds still receive HTTP `202` for batches of 40 or more items, but
+report admission rather than final launch status. Polling covers automatic browser
+interception, not manual sends. With older builds or manual sends, check Bridge
+activity and FluxDown after a timeout before deciding whether to retry.
 
 If the OEM stops foreground services in the background, set FluxDown Bridge to
 **Unrestricted** under Android battery settings.
@@ -201,8 +215,10 @@ Please report vulnerabilities according to [SECURITY.md](SECURITY.md).
 - The browser extension must be able to reach the same device's loopback
   interface. Remote desktop browsers, phones used through ADB port forwarding,
   and browsers in another network namespace are out of scope.
-- This repository has build and lint verification. Device behavior varies by
-  FluxDown version, Android release, Root implementation, and OEM policy.
+- Pushes to `main` and pull requests build Debug and Release APKs, run the full
+  JVM test suite and Android lint. CI success does not verify every device.
+  Behavior varies by FluxDown version, Android release, Root implementation,
+  browser, and OEM policy.
 
 ## Troubleshooting
 
@@ -252,6 +268,24 @@ For request-level diagnostics that contain no URLs, cookies, tokens, or bodies:
 ```bash
 adb logcat -s FluxDownBridge
 ```
+
+## Maintenance, support and funding
+
+Security fixes cover the latest release and `main`, as documented in
+[SECURITY.md](SECURITY.md). There is no fixed response SLA. Report reproducible
+bugs and compatibility issues in
+[GitHub Issues](https://github.com/a268926268926-web/FluxDown-Bridge/issues);
+use [GitHub Discussions](https://github.com/a268926268926-web/FluxDown-Bridge/discussions)
+for questions and maintenance discussions. Older APKs do not receive a separate
+backport commitment. Compatibility is limited to Android 8–17 and the FluxDown
+interface documented above; newer Android releases and OEM-specific power
+management need fresh verification.
+
+No verified donation channel is configured for this repository today. No payment
+through a third-party account is requested. Do not send money to accounts or links
+that are not listed in the project's GitHub funding metadata. Until a funding
+option is enabled there, issue reports, testing and focused patches are the
+available ways to support maintenance.
 
 ## Contributing
 

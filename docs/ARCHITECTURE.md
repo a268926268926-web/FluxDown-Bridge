@@ -58,19 +58,22 @@ sequenceDiagram
     Srv-->>Ext: JSON response
 ```
 
-The HTTP request finishes after the `am start` command returns. A successful
-response means Android accepted the launch request; completion of the actual
-download remains FluxDown's responsibility.
+For a single item or synchronous batch, the HTTP response reflects the launch
+command result. For [asynchronous batches](PROTOCOL.md#asynchronous-admission-after-v200),
+`202` confirms validation and admission only. Each item has a receipt that
+clients can query separately. A successful launch does not confirm that
+FluxDown created or completed a download.
 
 ## Server lifecycle
 
 1. The user enables the service from the UI.
 2. `BridgeService` calls `startForeground` before accepting traffic.
 3. `BridgeServer` binds to `127.0.0.1:17800`.
-4. One blocking selector waits for socket events. At most 12 requests are active;
-   up to 50 additional sockets can wait, including idle browser preconnections.
-   Short replies such as `/ping` need no worker thread. Download validation and
-   launches run off the selector; idle workers retire after ten seconds.
+4. One selector handles socket events. Up to 12 active slots cover reading and
+   handoff, with 50 more sockets allowed to wait, including idle preconnections.
+   A `202` does not free a slot until delivery finishes. While the 12 slots are
+   busy, admitted probes and bounded status queries still run on the selector.
+   Workers validate downloads and launch activities, retiring after ten idle seconds.
 5. `onDestroy` closes the listening socket, releases clients and interrupts workers.
 6. `START_STICKY` allows Android to recreate the service when appropriate.
 7. A process-local StateFlow publishes listener lifecycle events to the UI; the

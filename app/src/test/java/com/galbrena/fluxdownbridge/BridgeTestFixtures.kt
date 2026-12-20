@@ -33,11 +33,14 @@ internal class BridgeServerFixture(val token: String) : Closeable {
     @Volatile
     var failAt: Int = 0
 
+    @Volatile
+    var failureCode: Int = 1
+
     private val server = BridgeServer(token) { uri ->
         launches.add(uri)
         launchTimesNanos.add(System.nanoTime())
         if (failAt > 0 && launches.size == failAt) {
-            RootLauncher.Result(1, "fixture failure")
+            RootLauncher.Result(failureCode, "fixture failure")
         } else {
             RootLauncher.Result(0, "OK")
         }
@@ -49,6 +52,7 @@ internal class BridgeServerFixture(val token: String) : Closeable {
         launches.clear()
         launchTimesNanos.clear()
         failAt = 0
+        failureCode = 1
         BridgeActivityState.reset()
     }
 

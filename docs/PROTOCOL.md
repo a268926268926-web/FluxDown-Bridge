@@ -121,33 +121,86 @@ tracks.
 }
 ```
 
-The server launches items in order with a 250 ms delay between launches.
+Bridge validates all 1–1,024 items before the first launch. An invalid batch
+returns `400` with `sent: 0` and `total`. A bad item adds a one-based
+`failedIndex`; a malformed, empty or oversized batch has no item index. Launches
+within a batch run in order, 250 ms apart, stopping at the first failure.
 
-Success:
+### Synchronous result
+
+Batches with fewer than 40 items and no `X-FluxDown-Client: extension` header
+wait for the launch commands. A successful `200` response looks like this:
 
 ```json
 {
   "success": true,
-  "message": "2 item(s) sent to FluxDown"
+  "message": "2 item(s) sent to FluxDown",
+  "sent": 2,
+  "total": 2
 }
 ```
 
-All items are validated before the first launch. Invalid input returns `400`
-with `sent: 0`. When a specific item is invalid, the response includes its
-one-based `failedIndex`; malformed batch JSON or an absent/empty `items` array
-has no item index and omits `failedIndex`. During actual dispatch, the operation
-stops at the first Root launch failure; responses include `sent`, `total`, and a
-one-based `failedIndex` on failure. The `message` also includes these counts
-because the current extension displays only `success` and `message`.
+A launch failure returns `400` with `sent`, `total`, and `failedIndex`.
+`sent` counts successful launch commands, not created or completed downloads.
+A failed command cannot undo earlier launches.
 
-`sent` counts successful activity launch commands, not completed downloads or
-confirmed task creation. A partial failure cannot roll back prior launches;
-retrying the whole batch may duplicate those items.
+### Asynchronous admission (after v2.0.0)
 
-The 250 ms interval remains for FluxDown 0.5.9's asynchronous intake. Its browser
-extension uses a 15-second request timeout, so large batches can still time out
-(the fixed waits alone total 24.75 seconds for 100 items). There is no background
-queue or early success acknowledgment in this release.
+FluxDown extension `v0.6.15-rc.1` or newer polls receipts for automatic
+browser-intercept submissions. `v0.6.14` does not poll this HTTP endpoint.
+Manual submissions do not enter the extension's browser-intercept tracker.
+Send `X-FluxDown-Client: extension` for a receipt even on small batches. Batches
+of 40 or more items use receipts regardless of that header. Waiting for 100
+launches would take at least 24.75 seconds, longer than the 15-second timeout
+of the v0.5.9 extension. Instead, HTTP `202` means **accepted for processing**:
+
+```json
+{
+  "success": true,
+  "message": "accepted for handoff",
+  "data": { "transactionIds": ["batch-id-0", "batch-id-1"], "pendingCount": 2 }
+}
+```
+
+IDs are opaque and follow input order. Retry an asynchronous submission with the
+**same body bytes** while it is running or within 60 seconds of termination to get
+the original IDs without launching it again. A replay can omit `pendingCount`;
+query the IDs for actual results. A different serialization, a new listener, or a
+later retry can launch the items again. Synchronous submissions have no replay
+protection. There is no persistent queue.
+
+## `POST /download/status` — batch receipt lookup
+
+Send the same token header as for downloads. The body is limited to 64 KiB and
+must contain 1–256 nonblank string IDs, each at most 128 characters. Split
+longer lists across requests. Invalid queries return `400`, bad tokens `401`.
+
+```json
+{"transactionIds": ["batch-id-0", "batch-id-1"]}
+```
+
+```json
+{
+  "success": true,
+  "message": "status",
+  "data": { "statuses": { "batch-id-0": "accepted", "batch-id-1": "pending" } }
+}
+```
+
+- `pending`: not yet resolved. Poll again later.
+- `accepted`: the Android launch command succeeded, not proof of a download.
+- `failed`: the command reported failure or the item was not attempted after an
+  earlier failure. The extension can recover that item without replaying
+  successfully launched items.
+- `uncertain`: the launch outcome is ambiguous, for example after a timeout.
+- `unknown`: no matching or retained receipt. Check FluxDown before resubmitting.
+
+Only the current listener remembers receipts (up to 4,096 items). A command
+whose result is ambiguous, such as a timeout, returns `uncertain` and is not
+replayed automatically. A completed batch expires after 30 minutes and can be
+evicted sooner under pressure once its 60-second replay window has passed.
+Stopping the listener interrupts unfinished handoffs and clears lookup state.
+Status checks are not downloads and do not appear in the activity history.
 
 ## Error responses
 
@@ -165,6 +218,7 @@ Errors use this JSON shape:
 | `400` | Invalid JSON, request size, URL scheme, missing URL, or failed Root launch |
 | `401` | Missing or incorrect `X-FluxDown-Token` |
 | `404` | Unknown route |
+| `503` | `code: "queue_full"`: an admitted queued request reached its read deadline or receipt capacity is full |
 
 Common error messages include:
 
