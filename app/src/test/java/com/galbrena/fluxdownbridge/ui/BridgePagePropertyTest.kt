@@ -16,40 +16,6 @@ import java.util.TimeZone
 
 class BridgePagePropertyTest {
     @Test
-    fun everyPageBackTransitionFollowsFixedTree() {
-        val expected = mapOf(
-            BridgePage.HOME to ("FluxDown Bridge" to null),
-            BridgePage.SETTINGS to ("设置" to BridgePage.HOME),
-            BridgePage.CHECK to ("连接自检" to BridgePage.HOME),
-            BridgePage.HISTORY to ("活动记录" to BridgePage.HOME),
-            BridgePage.NOTIFICATIONS to ("服务通知" to BridgePage.SETTINGS),
-            BridgePage.HELP to ("使用帮助" to BridgePage.SETTINGS),
-        )
-        assertEquals("fixed page set", expected.keys, BridgePage.values().toSet())
-        for ((page, value) in expected) {
-            val (title, parent) = value
-            assertEquals("title of $page", title, page.title)
-            assertEquals("parent of $page", parent, page.parent)
-            assertEquals("back from $page", parent ?: BridgePage.HOME, page.backTarget)
-        }
-        val chains = listOf(
-            listOf(BridgePage.NOTIFICATIONS, BridgePage.SETTINGS, BridgePage.HOME),
-            listOf(BridgePage.HELP, BridgePage.SETTINGS, BridgePage.HOME),
-            listOf(BridgePage.CHECK, BridgePage.HOME),
-            listOf(BridgePage.HISTORY, BridgePage.HOME),
-            listOf(BridgePage.SETTINGS, BridgePage.HOME),
-        )
-        for (chain in chains) {
-            var current = chain.first()
-            for (expectedStep in chain.drop(1)) {
-                current = current.backTarget
-                assertEquals("back chain from ${chain.first()}", expectedStep, current)
-            }
-            assertEquals("back chain from ${chain.first()} stays at HOME", BridgePage.HOME, current.backTarget)
-        }
-    }
-
-    @Test
     fun navigationRestoresEveryRegisteredRouteAndFallsBackToHome() {
         for (page in BridgePage.values()) {
             assertEquals("saved route ${page.name}", page, bridgePageForRoute(page.name))

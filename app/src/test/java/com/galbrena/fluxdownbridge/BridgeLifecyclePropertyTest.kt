@@ -347,7 +347,10 @@ class BridgeLifecyclePropertyTest {
             assertTrue(entered.await(3, TimeUnit.SECONDS))
             val waiting = List(6) { index ->
                 connect().apply {
-                    getOutputStream().write("GET /ping HTTP/1.1\r\nOrigin: https://test-$index\r\n\r\n".toByteArray())
+                    val body = """{"url":"https://example.test/queued-$index"}"""
+                    val head = "POST /download HTTP/1.1\r\nOrigin: https://test-$index\r\n" +
+                        "X-FluxDown-Token: $token\r\nContent-Length: ${body.length}\r\n\r\n"
+                    getOutputStream().write((head + body).toByteArray())
                 }
             }
             awaitUntil("requests did not queue") { server.queuedClientCount == waiting.size }
@@ -361,8 +364,45 @@ class BridgeLifecyclePropertyTest {
             }
             awaitUntil("slots not returned") { server.activeClientCount == 0 && server.queuedClientCount == 0 }
             assertEquals(18L, BridgeActivityState.snapshot.value.requestCount)
-            assertEquals(12, launches.get())
-            assertEquals(12L, BridgeActivityState.snapshot.value.sentCount)
+            assertEquals(18, launches.get())
+            assertEquals(18L, BridgeActivityState.snapshot.value.sentCount)
+        } finally {
+            release.countDown()
+            server.stop()
+            sockets.forEach { it.close() }
+            BridgeActivityState.reset()
+        }
+    }
+
+    @Test
+    fun pingRemainsPromptWhileTwelveDownloadLaunchesAreActive() {
+        val entered = CountDownLatch(12)
+        val release = CountDownLatch(1)
+        val server = BridgeServer(token) {
+            entered.countDown()
+            release.await(5, TimeUnit.SECONDS)
+            RootLauncher.Result(0, "OK")
+        }
+        val sockets = mutableListOf<Socket>()
+        try {
+            server.start(0)
+            repeat(12) {
+                val socket = Socket(loopback, server.localPort).apply { soTimeout = 3_000 }
+                sockets.add(socket)
+                writeDownload(socket, token, "https://example.test/active-$it")
+            }
+            assertTrue("all download slots did not enter the launcher", entered.await(3, TimeUnit.SECONDS))
+            val startedAt = System.nanoTime()
+            val (status, json) = requestJson(server.localPort, "GET", "/ping")
+            val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
+            assertEquals(200, status)
+            assertTrue(json.getBoolean("success"))
+            assertTrue("ping took ${elapsedMs}ms with active launches", elapsedMs < 1_000)
+            assertEquals(BridgeConnectivityProbe.Result.READY, BridgeConnectivityProbe.check(token, server.localPort))
+            assertEquals(401, requestJson(server.localPort, "GET", "/api/v1/info", "wrong").first)
+            assertEquals(12, server.activeClientCount)
+            val lookup = requestJson(server.localPort, "POST", "/download/status", token, """{"transactionIds":["missing"]}""")
+            assertEquals("unknown", lookup.second.getJSONObject("data").getJSONObject("statuses").getString("missing"))
         } finally {
             release.countDown()
             server.stop()

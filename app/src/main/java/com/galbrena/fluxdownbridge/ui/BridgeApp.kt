@@ -328,7 +328,7 @@ internal fun BridgeApp(dynamic: Boolean, setDynamic: (Boolean) -> Unit) {
                         expandable = !compactHeader,
                         scrollBehavior = scrollBehavior,
                         navigationIcon = {
-                            if (page.parent != null) {
+                            if (page != BridgePage.HOME) {
                                 BridgeIcon(BridgeIcons.Back, "返回", ::navigateBack, mirrorInRtl = true)
                             }
                         },

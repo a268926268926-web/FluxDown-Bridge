@@ -24,18 +24,8 @@ internal enum class BridgePage(val title: String) {
     CHECK("连接自检"),
     NOTIFICATIONS("服务通知"),
     HELP("使用帮助"),
-    HISTORY("活动记录");
-
-    val parent: BridgePage?
-        get() = when (this) {
-            HOME -> null
-            SETTINGS, CHECK, HISTORY -> HOME
-            NOTIFICATIONS, HELP -> SETTINGS
-        }
+    HISTORY("活动记录"),
 }
-
-internal val BridgePage.backTarget: BridgePage
-    get() = parent ?: BridgePage.HOME
 
 internal val BridgeRuntimeState.allowsLocalSelfCheck: Boolean
     get() = this == BridgeRuntimeState.Running

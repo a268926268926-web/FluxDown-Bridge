@@ -22,13 +22,13 @@ Root 直接启动 FluxDown 的 `ExternalDownloadActivity`。
 - 使用 `SecureRandom` 生成 256 位随机访问令牌。
 - 支持单条和批量投递，批量开始前统一校验参数。
 - 显示服务实际启动、监听、停止和失败状态，无需轮询。
-- 通过事件显示最近接口请求与交接结果，仅保留进程内的最新记录。
+- 在首页查看最近一次请求和交接结果。**活动记录** 显示累计请求数和发送项数，最多保留 50 条进程内事件，可手动清空。
 - 令牌原地更新，更新时不重启监听。
 - 转发文件名、Cookie、Referer 和请求头。
 - 支持 `http`、`https`、`ftp`、`magnet` 与 `ed2k`。
 - 以前台服务运行；通知显示由系统设置管理，打开 App 不再自动申请通知权限。
-- 日常首页精简，连接配置默认折叠，重置令牌需确认；支持开机恢复。
-- 使用 Material 3 Expressive、Android 动态取色和安全区域边到边布局。
+- 首页可直接复制服务器地址和访问令牌，令牌默认隐藏。重置需确认，旧令牌立即失效。
+- 使用 [Miuix](https://github.com/compose-miuix-ui/miuix) 单页控制面板，支持深色模式、系统动态取色和预测性返回。
 - 使用纯 Kotlin 实现，不引入 JNI 或原生 ABI 构建矩阵。
 - 不修改 FluxDown 和浏览器扩展，避免增加两套更新维护成本。
 
@@ -40,7 +40,7 @@ Root 直接启动 FluxDown 的 `ExternalDownloadActivity`。
 | FluxDown Android | 必须包含 `com.fluxdown.app/.ExternalDownloadActivity` |
 | Root | KernelSU、Magisk 或其他可提供 `su -c` 的管理器 |
 | 浏览器 | 能加载 FluxDown 扩展的 Chromium 系浏览器 |
-| 构建 | JDK 21、Android SDK Platform 37、Build Tools 37.0.0 |
+| 构建 | JDK 21、Android SDK Platform 37.2、Build Tools 37.0.0 |
 
 Root 只用于跳过 Chromium 的自定义协议确认页，HTTP 服务和通知逻辑本身不调用 Root。
 
@@ -49,15 +49,13 @@ Root 只用于跳过 Chromium 的自定义协议确认页，HTTP 服务和通知
 1. 安装 FluxDown Android 版与 FluxDown 浏览器扩展。
 2. 从 [Releases](https://github.com/a268926268926-web/FluxDown-Bridge/releases)
    安装 Bridge，或从源码构建。
-3. 打开 **FluxDown Bridge**，点击 **测试 Root**。通知是否显示可在 **管理通知显示** 中选择。
-4. 在 Root 管理器中永久授权。
-5. 点击 **启动**。
-6. 在扩展的“远程服务器”设置中填写：
-   - 地址：`http://127.0.0.1:17800`
-   - 令牌：展开 App 的 **连接配置** 后复制
-   - 投递模式：`Always` 或 `Remote only`
-7. 关闭扩展里的 **FluxDown 自定义协议**。
-8. 打开一个正常 HTTP/HTTPS 下载链接，确认 FluxDown 直接打开。
+3. 打开 **FluxDown Bridge**，开启首页的 **本机桥接**，等待显示“正在监听”。
+4. 进入 **连接自检 → 运行自检**，按需允许 Root 授权。自检会核对监听、令牌、Root 和 FluxDown 入口，并尝试打开 `example.invalid` 测试链接。
+5. 回到首页，在 **浏览器连接** 中分别点 **服务器地址** 和 **访问令牌** 右侧的复制图标。无需先显示令牌。
+6. 在扩展的“远程服务器”设置里粘贴地址 `http://127.0.0.1:17800` 和令牌，投递模式选“仅远程 / Always”，关闭 **FluxDown 自定义协议**。
+7. 打开普通 HTTP/HTTPS 下载链接。在 **最近活动 → 活动记录** 确认是否收到请求，再到 FluxDown 核对任务。
+
+右上角 **设置** 可以管理 **开机恢复**（仅恢复关机前已开启的桥接）、**服务通知**、**电池与后台限制**，以及支持机型上的 **动态取色**。**使用帮助** 包含首次连接和排障说明。只有需要更换凭据时才用 **重置令牌**，之后要重新复制到扩展。
 
 如果系统在后台停止了前台服务，请在电池设置中把 FluxDown Bridge 设为
 **无限制**。
@@ -133,6 +131,9 @@ X-FluxDown-Token: <App 中显示的令牌>
 | `GET` | `/api/v1/info` | 鉴权后的就绪检查 | 是 |
 | `POST` | `/download` | 投递单个项目 | 是 |
 | `POST` | `/download/batch` | 投递多个项目 | 是 |
+| `POST` | `/download/status` | 按 `transactionIds` 查询批量交接回执 | 是 |
+
+> 回执功能在 `v2.0.0` 之后加入。扩展批次或 40 项以上的批次先整体校验，再返回 HTTP `202`，表示**已受理**，不是已发送或已下载。支持回执的客户端可查询每项结果。旧版扩展不显示回执时，请在 Bridge 的活动记录与 FluxDown 任务列表核对，勿在超时后直接整批重试。回执仅保留在本次监听的内存中，重启后不可查。
 
 最小请求示例：
 
@@ -181,12 +182,12 @@ Android 设备上的浏览器和 FluxDown。
 4. 如果接口和认证均正常，但扩展仍未连接，检查扩展自己的后台脚本；可关闭再启用该扩展。
 5. 如果接口无响应，检查后台冻结工具和系统电池限制，再重启服务测试。
 
-首页的“本地接口已开启”仅表示监听已建立；“已交给 FluxDown”表示 Android
+首页的“正在监听”仅表示监听已建立；“已交给 FluxDown”表示 Android
 启动请求成功，不代表下载任务已创建或下载完成。最近记录只保存在当前进程内。
 
 **服务正常，但 FluxDown 没有打开**
 
-1. 在 App 内运行 **测试 Root**。
+1. 打开 **连接自检**，查看 **Root 授权** 和 FluxDown 入口，点击 **运行自检**。
 2. 确认安装包中存在 `com.fluxdown.app` 和 `.ExternalDownloadActivity`。
 3. 检查 Root 管理器的授权和使用记录。
 4. 确认扩展内的“自定义协议”已关闭。
@@ -198,7 +199,7 @@ Android 设备上的浏览器和 FluxDown。
 
 **想隐藏通知但继续接收**
 
-在 **管理通知显示** 中关闭应用通知。Android 13 及以上可以隐藏通知栏中的
+打开 **设置 → 服务通知 → 打开系统通知设置**，在 Android 中关闭相应通知。只想减少打扰可以改用 **静默通知**。Android 13 及以上可以隐藏通知栏中的
 前台服务通知，系统“活动应用”中仍可能显示该服务。Bridge 不会因此主动停止监听。
 
 如果使用 Freezer 等工具，应先把 Bridge 设为不冻结：进程被冻结时，即使仍标记为

@@ -1,6 +1,8 @@
 package com.galbrena.fluxdownbridge
 
 import android.util.Log
+import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 import java.net.InetAddress
@@ -14,6 +16,7 @@ import java.nio.channels.ServerSocketChannel
 import java.nio.channels.SocketChannel
 import java.security.MessageDigest
 import java.util.ArrayDeque
+import java.util.Base64
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.ThreadPoolExecutor
@@ -33,6 +36,9 @@ internal class BridgeServer(
         private const val MAX_HEADER = 32 * 1024
         private const val MAX_BODY = 2 * 1024 * 1024
         private const val BATCH_DWELL_MS = 250L
+        private const val ASYNC_BATCH_MIN_ITEMS = 40
+        private const val MAX_BATCH_ITEMS = 1024
+        private const val MAX_STATUS_BYTES = 64 * 1024
         private val LOOPBACK = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
         private val SCHEMES = setOf("http", "https", "ftp", "magnet", "ed2k")
         private val NO_CONTENT = Response(204, "")
@@ -43,6 +49,7 @@ internal class BridgeServer(
         private val UNAUTHORIZED = Response(401, result(false, "remote_auth_failed").toString())
         private val BAD_REQUEST = Response(400, result(false, "invalid request").toString())
         private val NOT_FOUND = Response(404, result(false, "not found").toString())
+        private val BUSY = Response(503, result(false, "handoff queue full").put("code", "queue_full").toString())
 
         private fun result(success: Boolean, message: String) =
             JSONObject().put("success", success).put("message", message)
@@ -102,6 +109,7 @@ internal class BridgeServer(
         private val running get() = session === this
         private val clients = ArrayList<Client>(MAX_ACTIVE + MAX_PENDING)
         private val waiting = ArrayDeque<Client>()
+        private val receipts = BridgeDeliveryReceipts()
         private val finished = ConcurrentLinkedQueue<() -> Unit>()
         private val scratch = ByteBuffer.allocate(4096)
         private val workers = ThreadPoolExecutor(
@@ -113,7 +121,7 @@ internal class BridgeServer(
                 while (running) {
                     while (true) (finished.poll() ?: break).invoke()
                     expireClients()
-                    while (active < MAX_ACTIVE && waiting.isNotEmpty()) waiting.removeFirst().process()
+                    while (active < MAX_ACTIVE && waiting.isNotEmpty()) waiting.removeFirst().resumeDownload()
                     if (!running) break
                     selector.select(nextTimeoutMillis())
                     val keys = selector.selectedKeys().iterator()
@@ -129,6 +137,7 @@ internal class BridgeServer(
                 for (client in clients) client.channel.close()
                 selector.close()
                 server.close()
+                workers.awaitTermination(250, TimeUnit.MILLISECONDS)
             }
         }
 
@@ -167,10 +176,18 @@ internal class BridgeServer(
             return ((earliest - System.nanoTime() + 999_999) / 1_000_000).coerceAtLeast(1)
         }
 
+        private fun post(action: () -> Unit) {
+            finished.add(action)
+            selector.wakeup()
+        }
+
         private inner class Client(val channel: SocketChannel) {
             var deadline = System.nanoTime() + TIMEOUT_NS
             private var key: SelectionKey? = null
             private var started = 0L
+            private var admitted = false
+            private var queued = false
+            private var delivering = false
             private var input: ByteBuffer? = null
             private var request: Request? = null
             private var output: ByteBuffer? = null
@@ -179,31 +196,25 @@ internal class BridgeServer(
                 if (key == null) key = channel.register(selector, ops, this) else key?.interestOps(ops)
             }
 
+            private fun promote() {
+                pending--
+                active++
+                admitted = true
+            }
+
             fun process() {
                 try {
                     if (key == null) channel.configureBlocking(false)
                     if (output != null) return write()
-                    if (started == 0L && active == MAX_ACTIVE) {
-                        if (key == null) return watch(SelectionKey.OP_READ)
-                        // Already readable: queue once, without spinning on OP_READ.
-                        deadline = 0
-                        watch(0)
-                        waiting.addLast(this)
-                        return
-                    }
                     val buffer = input ?: scratch.apply { clear() }
                     val offset = buffer.position()
                     val count = channel.read(buffer)
                     if (count < 0) return reply(BAD_REQUEST)
-                    if (count == 0) {
-                        if (deadline == 0L) deadline = System.nanoTime() + TIMEOUT_NS
-                        return watch(SelectionKey.OP_READ)
-                    }
+                    if (count == 0) return watch(SelectionKey.OP_READ)
                     if (started == 0L) {
-                        pending--
-                        active++
                         started = System.nanoTime()
                         deadline = started + TIMEOUT_NS
+                        if (active < MAX_ACTIVE) promote()
                     } else if (System.nanoTime() - deadline >= 0) return reply(BAD_REQUEST)
                     val head = request
                     if (head == null) readHeader(buffer, offset)
@@ -223,9 +234,22 @@ internal class BridgeServer(
                     request = head
                     val bodyStart = i + 4
                     val available = size - bodyStart
-                    if (available >= head.length) return dispatch(head, buffer.array(), bodyStart)
-                    input = ByteBuffer.allocate(head.length).put(buffer.array(), bodyStart, available)
-                    return watch(SelectionKey.OP_READ)
+                    if (head.route == Route.STATUS && head.length > MAX_STATUS_BYTES) return reply(BAD_REQUEST)
+                    // Even at capacity, inspect the bounded header so liveness, readiness
+                    // and receipt lookups never have to wait behind a Root command.
+                    if (!admitted && (head.route.isDownload || (head.route != Route.STATUS && head.length > 0))) {
+                        if (active == MAX_ACTIVE) {
+                            // Retain only bytes already read. Do not allocate a 2 MiB body
+                            // for every waiting socket, or restart the read deadline.
+                            input = ByteBuffer.wrap(buffer.array().copyOfRange(bodyStart, size))
+                            queued = true
+                            watch(0)
+                            waiting.addLast(this)
+                            return
+                        }
+                        promote()
+                    }
+                    return receiveBody(head, buffer.array(), bodyStart, available)
                 }
                 if (size == MAX_HEADER) return reply(BAD_REQUEST)
                 // The shared first read never escapes the loop callback.
@@ -236,24 +260,40 @@ internal class BridgeServer(
                 watch(SelectionKey.OP_READ)
             }
 
+            fun resumeDownload() {
+                queued = false
+                promote()
+                val prefix = checkNotNull(input).array()
+                receiveBody(checkNotNull(request), prefix, 0, prefix.size)
+            }
+
+            private fun receiveBody(head: Request, bytes: ByteArray, offset: Int, available: Int) {
+                if (available >= head.length) return dispatch(head, bytes, offset)
+                input = ByteBuffer.allocate(head.length).put(bytes, offset, available)
+                watch(SelectionKey.OP_READ)
+            }
+
             private fun dispatch(head: Request, bytes: ByteArray, offset: Int) {
                 input = null
                 val route = head.route
                 if (route == Route.PREFLIGHT) return reply(NO_CONTENT)
                 val authorized = when (route) {
-                    Route.INFO, Route.DOWNLOAD, Route.BATCH ->
+                    Route.INFO, Route.DOWNLOAD, Route.BATCH, Route.STATUS ->
                         head.token != null && MessageDigest.isEqual(head.token.toByteArray(), tokenBytes)
                     else -> false
                 }
-                BridgeActivityState.requestReceived(when (route) {
-                    Route.PING -> RequestKind.PING
-                    Route.INFO -> if (authorized) RequestKind.READY else RequestKind.AUTH_FAILED
-                    Route.DOWNLOAD, Route.BATCH -> RequestKind.DOWNLOAD
-                    else -> RequestKind.UNKNOWN
-                })
+                if (route != Route.STATUS) {
+                    BridgeActivityState.requestReceived(when (route) {
+                        Route.PING -> RequestKind.PING
+                        Route.INFO -> if (authorized) RequestKind.READY else RequestKind.AUTH_FAILED
+                        Route.DOWNLOAD, Route.BATCH -> RequestKind.DOWNLOAD
+                        else -> RequestKind.UNKNOWN
+                    })
+                }
                 when (route) {
                     Route.PING -> return reply(PONG)
                     Route.INFO -> return reply(if (authorized) READY else UNAUTHORIZED)
+                    Route.STATUS -> return reply(if (!authorized) UNAUTHORIZED else statusResponse(bytes, offset, head.length))
                     Route.UNKNOWN -> return reply(NOT_FOUND)
                     else -> Unit
                 }
@@ -264,18 +304,50 @@ internal class BridgeServer(
                 }
                 deadline = 0
                 key?.interestOps(0)
-                // A complete small body may share scratch; a fragmented body is already owned.
-                val body = if (offset == 0) bytes else bytes.copyOfRange(offset, offset + head.length)
+                val body = if (offset == 0 && bytes.size == head.length) bytes
+                    else bytes.copyOfRange(offset, offset + head.length)
                 workers.execute {
                     if (!running) return@execute
-                    val response = download(body, batch) { running } ?: return@execute
-                    finished.add { reply(response) }
-                    selector.wakeup()
+                    val response = download(body, batch, head.client.equals("extension", true), receipts, { running }) { accepted ->
+                        // Keep the slot charged until delivery ends, even if the peer
+                        // has already received 202 and the socket has closed.
+                        post {
+                            delivering = true
+                            reply(accepted)
+                        }
+                    }
+                    post {
+                        if (delivering) {
+                            delivering = false
+                            if (!channel.isOpen) active--
+                        } else if (response != null) reply(response)
+                    }
                 }
             }
 
+            private fun statusResponse(bytes: ByteArray, offset: Int, length: Int): Response {
+                val ids = try {
+                    JSONObject(String(bytes, offset, length, Charsets.UTF_8)).optJSONArray("transactionIds")
+                } catch (_: JSONException) {
+                    return BAD_REQUEST
+                }
+                if (ids == null || ids.length() !in 1..256) return BAD_REQUEST
+                val statuses = JSONObject()
+                for (i in 0 until ids.length()) {
+                    val id = ids.opt(i) as? String ?: return BAD_REQUEST
+                    if (id.isBlank() || id.length > 128) return BAD_REQUEST
+                    statuses.put(id, receipts.status(id))
+                }
+                return Response(200, result(true, "status")
+                    .put("data", JSONObject().put("statuses", statuses)).toString())
+            }
+
             fun expire() {
-                if (started == 0L || output != null) close() else reply(BAD_REQUEST)
+                if (queued) {
+                    waiting.remove(this)
+                    queued = false
+                    reply(BUSY)
+                } else if (started == 0L || output != null) close() else reply(BAD_REQUEST)
             }
 
             private fun reply(response: Response) {
@@ -301,63 +373,84 @@ internal class BridgeServer(
             }
 
             private fun close() {
-                if (started == 0L) pending-- else active--
+                if (!admitted) pending-- else if (!delivering) active--
                 clients.remove(this)
                 channel.close()
             }
         }
     }
 
-    private fun download(body: ByteArray, batch: Boolean, running: () -> Boolean): Response? {
+    private fun download(
+        body: ByteArray,
+        batch: Boolean,
+        extension: Boolean,
+        receipts: BridgeDeliveryReceipts,
+        running: () -> Boolean,
+        onAdmission: (Response) -> Unit,
+    ): Response? {
         var total = if (batch) 0 else 1
-        var sent = 0
         var index = 0
-        var validated = false
-        try {
+        val protocols = try {
             val json = JSONObject(String(body, Charsets.UTF_8))
-            val protocols = if (batch) {
+            if (batch) {
                 val items = json.optJSONArray("items")
                 require(items != null && items.length() > 0) { "items array required" }
                 total = items.length()
-                // No side effects until every item is valid.
+                require(total <= MAX_BATCH_ITEMS) { "batch exceeds $MAX_BATCH_ITEMS items" }
                 List(total) { i ->
                     index = i + 1
                     buildProtocolUri(requireNotNull(items.optJSONObject(i)) { "item $index is not an object" })
                 }
             } else listOf(buildProtocolUri(json))
-            validated = true
-            for (protocol in protocols) {
-                if (!running()) throw InterruptedException()
-                index = sent + 1
-                check(launcher(protocol).ok())
-                sent++
-                // FluxDown 0.5.9 collects successive intents asynchronously.
-                if (sent < total) {
-                    if (!running()) throw InterruptedException()
-                    Thread.sleep(BATCH_DWELL_MS)
-                }
-            }
-            BridgeActivityState.dispatchFinished(BridgeDispatchOutcome.SENT, sent, total)
-            return if (batch) batchResponse(true, "$sent item(s) sent to FluxDown", sent, total) else SENT
         } catch (error: Exception) {
-            if (error is InterruptedException) {
-                Thread.currentThread().interrupt()
-                if (sent == 0 && !running()) return null
-            }
-            BridgeActivityState.dispatchFinished(
-                if (validated) BridgeDispatchOutcome.LAUNCH_FAILED else BridgeDispatchOutcome.INVALID_REQUEST,
-                sent, total,
-            )
-            if (!running()) return null
-            val reason = when {
-                validated -> "root launch failed"
-                error is IllegalArgumentException -> error.message ?: "invalid item"
-                else -> "invalid request body"
-            }
+            BridgeActivityState.dispatchFinished(BridgeDispatchOutcome.INVALID_REQUEST, 0, total)
+            val reason = if (error is IllegalArgumentException) error.message ?: "invalid item" else "invalid request body"
             if (!batch) return Response(400, result(false, reason).toString())
-            val message = if (index == 0) reason else "$sent/$total item(s) sent; item $index failed: $reason"
-            return batchResponse(false, message, sent, total, index)
+            val message = if (index == 0) reason else "0/$total item(s) sent; item $index failed: $reason"
+            return batchResponse(false, message, 0, total, index)
         }
+
+        val receipt = if (batch && (extension || total >= ASYNC_BATCH_MIN_ITEMS)) {
+            val fingerprint = Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(body))
+            val admission = receipts.admit(fingerprint, total) ?: return BUSY
+            val data = JSONObject().put("transactionIds", JSONArray(admission.batch.ids))
+            if (admission.fresh) data.put("pendingCount", total)
+            val accepted = Response(202, result(true, "accepted for handoff").put("data", data).toString())
+            if (!admission.fresh) return accepted
+            onAdmission(accepted)
+            admission.batch
+        } else null
+
+        var sent = 0
+        var failure = "rejected"
+        try {
+            for (protocol in protocols) {
+                if (!running()) break
+                failure = "uncertain"
+                val launch = launcher(protocol)
+                if (!launch.ok()) {
+                    if (launch.code != 124 && launch.code >= 0) failure = "failed"
+                    break
+                }
+                sent++
+                if (receipt != null) receipts.sent(receipt)
+                failure = "rejected"
+                // FluxDown 0.5.9 collects successive intents asynchronously.
+                if (sent < total && running()) Thread.sleep(BATCH_DWELL_MS)
+            }
+        } catch (error: Exception) {
+            if (error is InterruptedException) Thread.currentThread().interrupt()
+            else failure = "uncertain"
+        }
+        val success = sent == total
+        if (receipt != null) receipts.finish(receipt, if (success) null else failure)
+        BridgeActivityState.dispatchFinished(
+            if (success) BridgeDispatchOutcome.SENT else BridgeDispatchOutcome.LAUNCH_FAILED, sent, total,
+        )
+        if (receipt != null || !running()) return null
+        if (!batch) return if (success) SENT else Response(400, result(false, "root launch failed").toString())
+        if (success) return batchResponse(true, "$sent item(s) sent to FluxDown", sent, total)
+        return batchResponse(false, "$sent/$total item(s) sent; item ${sent + 1} failed: root launch failed", sent, total, sent + 1)
     }
 
     private fun batchResponse(success: Boolean, message: String, sent: Int, total: Int, failed: Int = 0): Response {
@@ -386,12 +479,20 @@ internal class BridgeServer(
         }
     }
 
-    private enum class Route(val method: String, val path: String) {
+    private enum class Route(val method: String, val path: String, val isDownload: Boolean = false) {
         PREFLIGHT("OPTIONS", "*"), PING("GET", "/ping"), INFO("GET", "/api/v1/info"),
-        DOWNLOAD("POST", "/download"), BATCH("POST", "/download/batch"), UNKNOWN("unknown", "unknown"),
+        STATUS("POST", "/download/status"),
+        DOWNLOAD("POST", "/download", true), BATCH("POST", "/download/batch", true),
+        UNKNOWN("unknown", "unknown"),
     }
 
-    private class Request(val route: Route, val origin: String?, val token: String?, val length: Int)
+    private class Request(
+        val route: Route,
+        val origin: String?,
+        val token: String?,
+        val client: String?,
+        val length: Int,
+    )
 
     private fun parseHeader(raw: String): Request? {
         val lineEnd = raw.indexOf("\r\n").let { if (it < 0) raw.length else it }
@@ -405,6 +506,7 @@ internal class BridgeServer(
             Route.entries.firstOrNull { it.method == method && it.path == path } ?: Route.UNKNOWN
         var length: Int? = null
         var token: String? = null
+        var client: String? = null
         var origin: String? = null
         var start = lineEnd + 2
         while (start < raw.length) {
@@ -421,12 +523,13 @@ internal class BridgeServer(
                         length = size
                     }
                     name.equals("X-FluxDown-Token", true) -> token = raw.substring(colon + 1, end).trim()
+                    name.equals("X-FluxDown-Client", true) -> client = raw.substring(colon + 1, end).trim()
                     name.equals("Origin", true) -> origin = raw.substring(colon + 1, end).trim()
                 }
             }
             start = end + 2
         }
-        return Request(route, origin, token, length ?: 0)
+        return Request(route, origin, token, client, length ?: 0)
     }
 
     private class Response(val status: Int, body: String) {
@@ -434,9 +537,11 @@ internal class BridgeServer(
         private val prefix = buildString {
             val reason = when (status) {
                 200 -> "OK"
+                202 -> "Accepted"
                 204 -> "No Content"
                 400 -> "Bad Request"
                 401 -> "Unauthorized"
+                503 -> "Service Unavailable"
                 else -> "Not Found"
             }
             append("HTTP/1.1 $status $reason\r\nContent-Type: application/json; charset=utf-8\r\n")

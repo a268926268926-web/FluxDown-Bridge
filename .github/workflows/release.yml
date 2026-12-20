@@ -1,0 +1,116 @@
+name: Publish signed release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Reviewed draft tag (vX.Y.Z)
+        required: true
+        type: string
+      sha256:
+        description: Confirm the SHA-256 from the locally signed APK
+        required: true
+        type: string
+
+permissions: {}
+concurrency:
+  group: publish-${{ github.repository }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.version }}
+  PIN: ${{ inputs.sha256 }}
+  API: repos/${{ github.repository }}
+  FIELDS: '. | {id,tag_name,draft,prerelease,target_commitish,body,assets:[.assets[]|{id,name,state,size,digest}]}'
+
+jobs:
+  stage:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # GitHub only lists drafts for callers with push access.
+    outputs:
+      id: ${{ steps.draft.outputs.id }}
+      fingerprint: ${{ steps.draft.outputs.fingerprint }}
+    steps:
+      - name: Select the exact maintainer draft and download its two assets
+        id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && $PIN =~ ^[a-fA-F0-9]{64}$ ]]
+          name="FluxDown-Bridge-${TAG#v}"
+          gh api --paginate --slurp "$API/releases?per_page=100" |
+            jq -e --arg tag "$TAG" --arg sha "$GITHUB_SHA" --arg name "$name" --arg pin "${PIN,,}" '
+              [ .[][] | select(.tag_name == $tag) ] | select(length == 1) | .[0] |
+              select(.draft and (.prerelease | not) and .target_commitish == $sha and
+                (.body | test("\\S")) and (.assets | length == 2) and
+                all(.assets[]; .state == "uploaded" and .size > 0) and
+                any(.assets[]; .name == ($name + ".apk") and .digest == ("sha256:" + $pin)) and
+                any(.assets[]; .name == ($name + "-SHA256SUMS.txt") and .size <= 4096))' > draft.json
+          echo "id=$(jq -r .id draft.json)" >> "$GITHUB_OUTPUT"
+          echo "fingerprint=$(jq -Sc "$FIELDS" draft.json | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          mkdir assets
+          for file in "$name.apk" "$name-SHA256SUMS.txt"; do
+            id=$(jq -r --arg file "$file" '.assets[] | select(.name == $file) | .id' draft.json)
+            gh api -H 'Accept: application/octet-stream' "$API/releases/assets/$id" > "assets/$file"
+            digest=$(sha256sum "assets/$file" | cut -d' ' -f1)
+            jq -e --arg id "$id" --arg hash "$digest" 'any(.assets[]; (.id|tostring)==$id and .digest==("sha256:"+$hash))' draft.json
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: signed-assets
+          path: assets/
+          retention-days: 1
+          if-no-files-found: error
+
+  verify:
+    needs: stage
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/download-artifact@v7
+        with:
+          name: signed-assets
+          path: ${{ runner.temp }}/assets
+      - name: Verify checksum, version, signer and non-debuggable APK
+        shell: bash
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'build-tools;37.0.0'
+          bash scripts/verify-release.sh "$TAG" "$PIN" "$RUNNER_TEMP/assets"
+
+  publish:
+    needs: [stage, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Recheck main, Android CI, tag and immutable asset identities
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ID: ${{ needs.stage.outputs.id }}
+          VERIFIED: ${{ needs.stage.outputs.fingerprint }}
+        run: |
+          set -euo pipefail
+          [[ $(gh api "$API/git/ref/heads/main" --jq .object.sha) == "$GITHUB_SHA" ]]
+          [[ $(gh api "$API/actions/workflows/android.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA&per_page=1" --jq '.workflow_runs[0].conclusion') == success ]]
+          gh api "$API/git/matching-refs/tags/$TAG" |
+            jq -e --arg ref "refs/tags/$TAG" --arg sha "$GITHUB_SHA" 'all(.[]; .ref != $ref or .object.sha == $sha)'
+          current=$(gh api "$API/releases/$ID" | jq -Sc "$FIELDS" | sha256sum | cut -d' ' -f1)
+          [[ $current == "$VERIFIED" ]]
+          gh api -X PATCH "$API/releases/$ID" -F draft=false --jq .html_url

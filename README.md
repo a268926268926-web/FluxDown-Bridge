@@ -45,7 +45,7 @@ root to open FluxDown's `ExternalDownloadActivity` directly.
 | FluxDown for Android | Must expose `com.fluxdown.app/.ExternalDownloadActivity` |
 | Root | KernelSU, Magisk, or another manager that provides `su -c` |
 | Browser | A Chromium-based browser capable of loading the FluxDown extension |
-| Build tools | JDK 21, Android SDK Platform 37, Build Tools 37.0.0 |
+| Build tools | JDK 21, Android SDK Platform 37.2, Build Tools 37.0.0 |
 
 Root is used only to launch FluxDown's exported intent without Chromium's
 custom-protocol confirmation. The bridge does not request root for its HTTP
@@ -148,6 +148,12 @@ X-FluxDown-Token: <token shown in the Android app>
 | `GET` | `/api/v1/info` | Authenticated readiness check | Yes |
 | `POST` | `/download` | Hand off one item | Yes |
 | `POST` | `/download/batch` | Hand off multiple items | Yes |
+| `POST` | `/download/status` | Look up batch handoff receipts | Yes |
+
+After v2.0.0, extension batches and batches of 40 or more items return `202`
+after validation. Admission is **not** a successful launch. Clients can poll the
+returned `transactionIds`; with older extensions check Bridge history and
+FluxDown before retrying. Receipts live only in the running listener.
 
 Minimal request:
 
