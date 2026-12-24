@@ -91,6 +91,51 @@ does not request that permission again. A third-party freezer can still suspend
 the process, including when it exempts only apps with visible notifications;
 Bridge must be excluded from that freezing policy for continuous reception.
 
+### Measured request-path optimization (2026-12-24)
+
+The frozen baseline release build emitted one INFO request record for each
+validated `/ping` request. The minimal change in `BridgeServer` keeps startup
+and operational warnings, but moves the per-request record behind
+`Log.isLoggable("FluxDownBridge", DEBUG)` and emits it at DEBUG. With the tag at
+its default INFO level, the candidate emitted zero per-request records; setting
+`log.tag.FluxDownBridge` to DEBUG restored the diagnostic record without
+changing the HTTP response. `BridgeServerLoggingPropertyTest` covers the
+response/logging contract, and the final Android run verified both filter
+states.
+
+The same native client (100 warmups, then 3 repeats × 3 rounds × 500 fresh
+serial loopback connections) was run in three interleaved cycles per side for
+foreground screen-on, actual background (launcher top-resumed), and screen-off
+(Dozing/Asleep). Each reported side therefore has 27 validated steady-state
+rounds after excluding its 100-request warmup per cycle. Baseline was the
+frozen current-source APK
+`d4f559f7993cb94459c395369b63668b083fa542fa55dee7c075833b6d85e517`; candidate
+was the final current-source release build
+`37fe369f77df2a2c7b5ecf103f4c7bf10794a80b2750a2ad84dba858dd54dff8`. Both ran
+on the same temporary COW AVD: Android 17/API 37, x86_64, SwiftShader,
+1080×2400/420 dpi, serial `emulator-5582`. The candidate SHA includes the
+constructor-compatibility fix; the table below was remeasured against that
+exact APK. It is not the immutable published v2.0.0 asset (SHA-256
+`9255266c248152d7fb51d444d008510fc27369045c622330b516e556cd9d4bb7`). Every
+native-client response passed HTTP status, content-length and JSON/pong checks.
+
+| State | Valid rounds/side | Throughput median | p50 median | p95 median | App CPU ticks median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Foreground, screen on | 27 | 3499.24 → 3756.21 ops/s (+7.34%) | 242.92 → 225.13 µs (-7.32%) | 469.25 → 429.81 µs (-8.40%) | 82 → 79 (-3.66%) |
+| Background, screen on | 27 | 3718.83 → 4156.00 ops/s (+11.76%) | 229.78 → 202.14 µs (-12.03%) | 462.95 → 398.52 µs (-13.92%) | 59 → 47 (-20.34%) |
+| Background, screen off (Dozing/Asleep) | 27 | 3484.71 → 3864.19 ops/s (+10.89%) | 233.12 → 220.72 µs (-5.32%) | 501.10 → 392.73 µs (-21.63%) | 56 → 50 (-10.71%) |
+
+These are emulator CPU/timing proxies, not a physical battery measurement or
+ARM result. PSS deltas varied between runs and are not claimed as an
+improvement. The final APK was confirmed as an active foreground service while
+the app notification setting was IMPORTANCE_NONE; loopback still accepted
+requests. The isolated AVD did not have `com.fluxdown.app` installed, so actual
+FluxDown Activity handoff/download completion was NOT RUN. `simpleperf` was
+unavailable because emulator perf events were denied. The raw client rounds,
+process counters and filtered logcat captures are archived in
+[`docs/performance-evidence/2026-12-24-request-log-differential.zip`](performance-evidence/2026-12-24-request-log-differential.zip)
+(SHA-256 `7af62d8f6a03a43a67c0f7affbd663f322a815bdf926c3b0bc598a50c689e59b`).
+
 The service never binds to `0.0.0.0` and has no LAN discovery mechanism.
 
 ## Intent handoff

@@ -263,11 +263,17 @@ worker failures instead of assuming visible notifications are universally
 required. Validate channel-hiding behavior separately on other Android versions
 and ROMs.
 
-For request-level diagnostics that contain no URLs, cookies, tokens, or bodies:
+For request-level diagnostics that contain no URLs, cookies, tokens, or bodies,
+per-request entries are opt-in at DEBUG so normal operation does not write one
+log record per request:
 
 ```bash
-adb logcat -s FluxDownBridge
+adb shell setprop log.tag.FluxDownBridge DEBUG
+adb logcat -s FluxDownBridge:D
 ```
+
+Set the tag back to `INFO` to suppress per-request entries. Startup and
+operational warnings remain available at their normal levels.
 
 ## Maintenance, support and funding
 

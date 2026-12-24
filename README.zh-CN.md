@@ -231,11 +231,14 @@ Android 设备上的浏览器和 FluxDown。
 的通用前提；应区分通知权限、进程冻结和扩展后台故障。其他 Android 版本及 ROM
 应分别验证通知渠道隐藏后的行为。
 
-如需查看不包含 URL、Cookie、令牌和请求体的请求级日志：
+如需查看不包含 URL、Cookie、令牌和请求体的请求级日志，须显式开启 DEBUG：
 
 ```bash
-adb logcat -s FluxDownBridge
+adb shell setprop log.tag.FluxDownBridge DEBUG
+adb logcat -s FluxDownBridge:D
 ```
+
+设回 `INFO` 可关闭请求级日志；服务启动和运行警告仍按原级别输出。
 
 ## 贡献
 

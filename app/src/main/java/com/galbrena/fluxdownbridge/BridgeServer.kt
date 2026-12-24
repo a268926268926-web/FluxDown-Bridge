@@ -23,13 +23,32 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
-internal class BridgeServer(
+internal class BridgeServer private constructor(
     token: String,
-    private val launcher: (String) -> RootLauncher.Result = RootLauncher::openFluxDown,
+    private val launcher: (String) -> RootLauncher.Result,
+    private val requestLoggerEnabled: () -> Boolean,
+    private val requestLogger: (String) -> Unit,
 ) {
+    constructor(
+        token: String,
+        launcher: (String) -> RootLauncher.Result = RootLauncher::openFluxDown,
+    ) : this(
+        token,
+        launcher,
+        { Log.isLoggable(TAG, Log.DEBUG) },
+        { Log.d(TAG, it) },
+    )
+
     companion object {
         const val PORT = 17800
         private const val TAG = "FluxDownBridge"
+
+        internal fun withRequestLogger(
+            token: String,
+            requestLoggerEnabled: () -> Boolean,
+            requestLogger: (String) -> Unit,
+            launcher: (String) -> RootLauncher.Result = RootLauncher::openFluxDown,
+        ) = BridgeServer(token, launcher, requestLoggerEnabled, requestLogger)
         private const val MAX_ACTIVE = 12
         private const val MAX_PENDING = 50
         private const val TIMEOUT_NS = 3_000_000_000L
@@ -352,9 +371,9 @@ internal class BridgeServer(
 
             private fun reply(response: Response) {
                 val head = request
-                if (head != null || started != 0L) {
+                if ((head != null || started != 0L) && requestLoggerEnabled()) {
                     val elapsed = (System.nanoTime() - started) / 1_000_000
-                    Log.i(TAG, "request method=${head?.route?.method ?: "unknown"} path=${head?.route?.path ?: "unknown"}" +
+                    requestLogger("request method=${head?.route?.method ?: "unknown"} path=${head?.route?.path ?: "unknown"}" +
                         " status=${response.status} durationMs=$elapsed activeClients=$active")
                 }
                 output = response.encode(head?.origin)
