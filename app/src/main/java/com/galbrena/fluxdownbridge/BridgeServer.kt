@@ -21,6 +21,7 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 internal class BridgeServer private constructor(
@@ -129,10 +130,17 @@ internal class BridgeServer private constructor(
         private val clients = ArrayList<Client>(MAX_ACTIVE + MAX_PENDING)
         private val waiting = ArrayDeque<Client>()
         private val receipts = BridgeDeliveryReceipts()
+        // Exactly one turn per live batch. Only shutdown can reject a turn:
+        // admission reserves capacity before the first enqueue or 202 reply.
+        private val sender = ThreadPoolExecutor(
+            1, 1, 10, TimeUnit.SECONDS, ArrayBlockingQueue(BridgeDeliveryReceipts.MAX_LIVE_BATCHES),
+            { work -> Thread(work, "fluxdown-send").apply { isDaemon = true } },
+            { work, _ -> (work as Delivery).finish("failed") },
+        ).apply { allowCoreThreadTimeOut(true) }
         private val finished = ConcurrentLinkedQueue<() -> Unit>()
         private val scratch = ByteBuffer.allocate(4096)
         private val workers = ThreadPoolExecutor(
-            MAX_ACTIVE, MAX_ACTIVE, 10, TimeUnit.SECONDS, ArrayBlockingQueue(MAX_ACTIVE),
+            1, MAX_ACTIVE, 10, TimeUnit.SECONDS, ArrayBlockingQueue(MAX_ACTIVE),
             { work -> Thread(work, "fluxdown-client").apply { isDaemon = true } },
         ).apply { allowCoreThreadTimeOut(true) }
         val loop = thread(start = false, isDaemon = true, name = "fluxdown-bridge") {
@@ -153,10 +161,12 @@ internal class BridgeServer private constructor(
                 }
             } finally {
                 workers.shutdownNow()
+                sender.shutdownNow().forEach { (it as Delivery).finish("failed") }
                 for (client in clients) client.channel.close()
                 selector.close()
                 server.close()
                 workers.awaitTermination(250, TimeUnit.MILLISECONDS)
+                sender.awaitTermination(150, TimeUnit.MILLISECONDS)
             }
         }
 
@@ -200,13 +210,55 @@ internal class BridgeServer private constructor(
             selector.wakeup()
         }
 
+        private inner class Delivery(
+            val protocols: List<String>,
+            val batch: BridgeDeliveryReceipts.Batch,
+        ) : Runnable {
+            private var nextTurn = 0L
+            private val completed = AtomicBoolean(false)
+
+            override fun run() {
+                try {
+                    if (batch.sent > 0) {
+                        try {
+                            TimeUnit.NANOSECONDS.sleep(nextTurn - System.nanoTime())
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            return finish("failed")
+                        }
+                    }
+                    if (!running) return finish("failed")
+                    val failure = launchFailure(protocols[batch.sent])
+                    if (failure != null) return finish(failure)
+                    if (batch.sent + 1 == protocols.size) return finish(null, markSent = true)
+                    receipts.sent(batch)
+                    nextTurn = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(BATCH_DWELL_MS)
+                    sender.execute(this)
+                } catch (error: Throwable) {
+                    if (error is InterruptedException) Thread.currentThread().interrupt()
+                    finish("uncertain")
+                    if (error is Error) throw error
+                }
+            }
+
+            fun finish(failure: String?, markSent: Boolean = false) {
+                if (!completed.compareAndSet(false, true)) return
+                val finalSent = if (markSent) protocols.size else batch.sent
+                try {
+                    // Publish activity counts before exposing the terminal receipt status.
+                    recordDelivery(finalSent, protocols.size, failure)
+                } finally {
+                    receipts.finish(batch, failure, markSent = markSent)
+                }
+            }
+        }
+
         private inner class Client(val channel: SocketChannel) {
             var deadline = System.nanoTime() + TIMEOUT_NS
             private var key: SelectionKey? = null
             private var started = 0L
             private var admitted = false
             private var queued = false
-            private var delivering = false
             private var input: ByteBuffer? = null
             private var request: Request? = null
             private var output: ByteBuffer? = null
@@ -325,22 +377,16 @@ internal class BridgeServer private constructor(
                 key?.interestOps(0)
                 val body = if (offset == 0 && bytes.size == head.length) bytes
                     else bytes.copyOfRange(offset, offset + head.length)
+                // execute() creates a new core worker even when another is idle. Grow
+                // with admitted clients, not request count. A blocked synchronous
+                // launch still owns its slot, so a peer can always get a worker.
+                if (workers.corePoolSize != active) workers.corePoolSize = active
                 workers.execute {
                     if (!running) return@execute
-                    val response = download(body, batch, head.client.equals("extension", true), receipts, { running }) { accepted ->
-                        // Keep the slot charged until delivery ends, even if the peer
-                        // has already received 202 and the socket has closed.
-                        post {
-                            delivering = true
-                            reply(accepted)
-                        }
+                    val response = download(body, batch, head.client.equals("extension", true), receipts, { running }) { items, receipt ->
+                        sender.execute(Delivery(items, receipt))
                     }
-                    post {
-                        if (delivering) {
-                            delivering = false
-                            if (!channel.isOpen) active--
-                        } else if (response != null) reply(response)
-                    }
+                    if (running) post { reply(response) }
                 }
             }
 
@@ -392,7 +438,7 @@ internal class BridgeServer private constructor(
             }
 
             private fun close() {
-                if (!admitted) pending-- else if (!delivering) active--
+                if (admitted) active-- else pending--
                 clients.remove(this)
                 channel.close()
             }
@@ -405,8 +451,8 @@ internal class BridgeServer private constructor(
         extension: Boolean,
         receipts: BridgeDeliveryReceipts,
         running: () -> Boolean,
-        onAdmission: (Response) -> Unit,
-    ): Response? {
+        enqueue: (List<String>, BridgeDeliveryReceipts.Batch) -> Unit,
+    ): Response {
         var total = if (batch) 0 else 1
         var index = 0
         val protocols = try {
@@ -429,52 +475,86 @@ internal class BridgeServer private constructor(
             return batchResponse(false, message, 0, total, index)
         }
 
-        val receipt = if (batch && (extension || total >= ASYNC_BATCH_MIN_ITEMS)) {
+        if (batch && (extension || total >= ASYNC_BATCH_MIN_ITEMS)) {
             val fingerprint = Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(body))
             val admission = receipts.admit(fingerprint, total) ?: return BUSY
             val data = JSONObject().put("transactionIds", JSONArray(admission.batch.ids))
             if (admission.fresh) data.put("pendingCount", total)
             val accepted = Response(202, result(true, "accepted for handoff").put("data", data).toString())
-            if (!admission.fresh) return accepted
-            onAdmission(accepted)
-            admission.batch
-        } else null
+            if (admission.fresh) enqueue(protocols, admission.batch)
+            return accepted
+        }
 
         var sent = 0
-        var failure = "failed"
-        try {
-            for (protocol in protocols) {
-                if (!running()) break
-                failure = "uncertain"
-                val launch = launcher(protocol)
-                if (!launch.ok()) {
-                    if (launch.code != 124 && launch.code >= 0) failure = "failed"
+        var lastFailure: String? = null
+        for (protocol in protocols) {
+            if (sent > 0) {
+                try {
+                    Thread.sleep(BATCH_DWELL_MS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    lastFailure = "failed"
                     break
                 }
-                sent++
-                if (receipt != null) receipts.sent(receipt)
-                failure = "failed"
-                // FluxDown 0.5.9 collects successive intents asynchronously.
-                if (sent < total && running()) Thread.sleep(BATCH_DWELL_MS)
             }
-        } catch (error: Exception) {
-            if (error is InterruptedException) Thread.currentThread().interrupt()
-            else failure = "uncertain"
+            if (!running()) {
+                lastFailure = "failed"
+                break
+            }
+            val failure = launchFailure(protocol)
+            if (failure != null) {
+                lastFailure = failure
+                break
+            }
+            sent++
         }
         val success = sent == total
-        if (receipt != null) receipts.finish(receipt, if (success) null else failure)
-        BridgeActivityState.dispatchFinished(
-            if (success) BridgeDispatchOutcome.SENT else BridgeDispatchOutcome.LAUNCH_FAILED, sent, total,
-        )
-        if (receipt != null || !running()) return null
-        if (!batch) return if (success) SENT else Response(400, result(false, "root launch failed").toString())
+        val failure = if (success) null else lastFailure ?: "failed"
+        recordDelivery(sent, total, failure)
+        val uncertain = failure == "uncertain"
+        val errorCode = if (uncertain) "launch_uncertain" else null
+        val failureReason = if (uncertain) "root launch outcome uncertain; check FluxDown before retrying" else "root launch failed"
+        if (!batch) {
+            if (success) return SENT
+            val bodyJson = result(false, failureReason).apply { if (errorCode != null) put("code", errorCode) }
+            return Response(400, bodyJson.toString())
+        }
         if (success) return batchResponse(true, "$sent item(s) sent to FluxDown", sent, total)
-        return batchResponse(false, "$sent/$total item(s) sent; item ${sent + 1} failed: root launch failed", sent, total, sent + 1)
+        return batchResponse(false, "$sent/$total item(s) sent; item ${sent + 1} failed: $failureReason", sent, total, sent + 1, errorCode)
     }
 
-    private fun batchResponse(success: Boolean, message: String, sent: Int, total: Int, failed: Int = 0): Response {
+    private fun launchFailure(protocol: String): String? = try {
+        val result = launcher(protocol)
+        when {
+            result.ok() -> null
+            result.code == 124 || result.code < 0 -> "uncertain"
+            else -> "failed"
+        }
+    } catch (error: Exception) {
+        if (error is InterruptedException) Thread.currentThread().interrupt()
+        "uncertain"
+    }
+
+    private fun recordDelivery(sent: Int, total: Int, failure: String? = null) {
+        val outcome = when {
+            sent == total -> BridgeDispatchOutcome.SENT
+            failure == "uncertain" -> BridgeDispatchOutcome.LAUNCH_UNCERTAIN
+            else -> BridgeDispatchOutcome.LAUNCH_FAILED
+        }
+        BridgeActivityState.dispatchFinished(outcome, sent, total)
+    }
+
+    private fun batchResponse(
+        success: Boolean,
+        message: String,
+        sent: Int,
+        total: Int,
+        failed: Int = 0,
+        code: String? = null,
+    ): Response {
         val json = result(success, message).put("sent", sent).put("total", total)
         if (failed > 0) json.put("failedIndex", failed)
+        if (code != null) json.put("code", code)
         return Response(if (success) 200 else 400, json.toString())
     }
 
@@ -520,7 +600,12 @@ internal class BridgeServer private constructor(
         val targetEnd = raw.indexOf(' ', methodEnd + 1)
         if (targetEnd !in methodEnd + 2 until lineEnd) return null
         val method = raw.substring(0, methodEnd)
-        val path = raw.substring(methodEnd + 1, targetEnd).substringBefore('?')
+        if (!isToken(method, 0, method.length)) return null
+        val target = raw.substring(methodEnd + 1, targetEnd)
+        if (target.any { it.code < 0x21 || it.code == 0x7f }) return null
+        val version = raw.substring(targetEnd + 1, lineEnd)
+        if (version != "HTTP/1.1" && version != "HTTP/1.0") return null
+        val path = target.substringBefore('?')
         val route = if (method == "OPTIONS") Route.PREFLIGHT else
             Route.entries.firstOrNull { it.method == method && it.path == path } ?: Route.UNKNOWN
         var length: Int? = null
@@ -530,25 +615,56 @@ internal class BridgeServer private constructor(
         var start = lineEnd + 2
         while (start < raw.length) {
             val end = raw.indexOf("\r\n", start).let { if (it < 0) raw.length else it }
+            if (end == start) return null
             var colon = start
             while (colon < end && raw[colon] != ':') colon++
-            if (colon in start + 1 until end) {
-                val name = raw.substring(start, colon).trim()
-                when {
-                    name.equals("Content-Length", true) -> {
-                        val value = raw.substring(colon + 1, end).trim()
-                        val size = contentLength(value, MAX_BODY) ?: return null
-                        if (length != null && length != size) return null
-                        length = size
-                    }
-                    name.equals("X-FluxDown-Token", true) -> token = raw.substring(colon + 1, end).trim()
-                    name.equals("X-FluxDown-Client", true) -> client = raw.substring(colon + 1, end).trim()
-                    name.equals("Origin", true) -> origin = raw.substring(colon + 1, end).trim()
+            if (colon !in start + 1 until end) return null
+            if (!isToken(raw, start, colon)) return null
+            val name = raw.substring(start, colon)
+            val value = trimOws(raw, colon + 1, end)
+            if (value.any { (it.code < 0x20 && it != '\t') || it.code == 0x7f }) return null
+            when {
+                name.equals("Transfer-Encoding", true) -> return null
+                name.equals("Content-Length", true) -> {
+                    val size = contentLength(value, MAX_BODY) ?: return null
+                    if (length != null && length != size) return null
+                    length = size
+                }
+                name.equals("X-FluxDown-Token", true) -> {
+                    if (token != null && token != value) return null
+                    token = value
+                }
+                name.equals("X-FluxDown-Client", true) -> {
+                    if (client != null && client != value) return null
+                    client = value
+                }
+                name.equals("Origin", true) -> {
+                    if (origin != null && origin != value) return null
+                    origin = value
                 }
             }
             start = end + 2
         }
         return Request(route, origin, token, client, length ?: 0)
+    }
+
+    private fun isToken(text: String, start: Int, end: Int): Boolean {
+        if (start >= end) return false
+        for (i in start until end) {
+            val ch = text[i]
+            val valid = ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' ||
+                ch in "!#$%&'*+-.^_`|~"
+            if (!valid) return false
+        }
+        return true
+    }
+
+    private fun trimOws(text: String, start: Int, end: Int): String {
+        var first = start
+        var last = end
+        while (first < last && (text[first] == ' ' || text[first] == '\t')) first++
+        while (last > first && (text[last - 1] == ' ' || text[last - 1] == '\t')) last--
+        return text.substring(first, last)
     }
 
     private class Response(val status: Int, body: String) {

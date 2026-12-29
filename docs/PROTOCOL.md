@@ -17,7 +17,10 @@ http://127.0.0.1:17800
   `Cache-Control: no-store`.
 - Header blocks are limited to 32 KiB.
 - `Content-Length` is required for request bodies. It must be unsigned decimal,
-  at most 2 MiB. Conflicting lengths return `400` before any handoff.
+  at most 2 MiB (bounding HTTP parsing only; device command-argument limits for
+  encoded `su -c` handoffs are not proven at 2 MiB). Conflicting lengths,
+  `Transfer-Encoding`, conflicting duplicate key headers, control characters, and
+  malformed header lines return `400` before any handoff.
 - Supported item URL schemes are `http`, `https`, `ftp`, `magnet`, and `ed2k`.
 
 ## `OPTIONS` — CORS preflight
@@ -124,7 +127,10 @@ tracks.
 Bridge validates all 1–1,024 items before the first launch. An invalid batch
 returns `400` with `sent: 0` and `total`. A bad item adds a one-based
 `failedIndex`; a malformed, empty or oversized batch has no item index. Launches
-within a batch run in order, 250 ms apart, stopping at the first failure.
+within a batch run in order, at least 250 ms apart, stopping at the first failure.
+Different batches can interleave. After Android reports a cold start, the next
+launch waits for a longer intake interval. Neither interval guarantees that the
+recipient has added the previous link to its form.
 
 ### Synchronous result
 
@@ -141,14 +147,18 @@ wait for the launch commands. A successful `200` response looks like this:
 ```
 
 A launch failure returns `400` with `sent`, `total`, and `failedIndex`.
+When the failing launch outcome is ambiguous (for example timeout code `124`,
+negative exit code, or launcher exception), the response also includes
+`code: "launch_uncertain"` so callers do not treat it as a clean refusal.
 `sent` counts successful launch commands, not created or completed downloads.
 A failed command cannot undo earlier launches.
 
 ### Asynchronous admission (after v2.0.0)
 
-FluxDown extension `v0.6.15-rc.1` or newer polls receipts for automatic
-browser-intercept submissions. `v0.6.14` does not poll this HTTP endpoint.
-Manual submissions do not enter the extension's browser-intercept tracker.
+FluxDown extension `v0.6.15-rc.1` or newer polls receipts for batches with
+transaction IDs (`v0.6.14` does not poll this HTTP endpoint). RC source
+excerpts allow tracking manual batches in `notifyOnly` mode (without automatic
+fallback); live browser verification of the RC extension remains pending.
 Send `X-FluxDown-Client: extension` for a receipt even on small batches. Batches
 of 40 or more items use receipts regardless of that header. Waiting for 100
 launches would take at least 24.75 seconds, longer than the 15-second timeout
@@ -168,6 +178,11 @@ the original IDs without launching it again. A replay can omit `pendingCount`;
 query the IDs for actual results. A different serialization, a new listener, or a
 later retry can launch the items again. Synchronous submissions have no replay
 protection. There is no persistent queue.
+
+At most 12 asynchronous batches can be live at once, independently of the 12
+active HTTP slots. A new batch that cannot reserve delivery or receipt capacity
+gets `503` before launch. A matching retry does not need a free delivery slot.
+A full set of *synchronous* requests can still delay admission at the HTTP layer.
 
 ## `POST /download/status` — batch receipt lookup
 
@@ -215,10 +230,10 @@ Errors use this JSON shape:
 
 | Status | Meaning |
 | --- | --- |
-| `400` | Invalid JSON, request size, URL scheme, missing URL, or failed Root launch |
+| `400` | Invalid JSON, request size, header framing, URL scheme, missing URL, or failed/uncertain Root launch (`code: "launch_uncertain"` when ambiguous) |
 | `401` | Missing or incorrect `X-FluxDown-Token` |
 | `404` | Unknown route |
-| `503` | `code: "queue_full"`: an admitted queued request reached its read deadline or receipt capacity is full |
+| `503` | `code: "queue_full"`: a queued request reached its read deadline or delivery/receipt capacity is full |
 
 Common error messages include:
 

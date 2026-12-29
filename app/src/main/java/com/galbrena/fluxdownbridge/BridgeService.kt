@@ -50,9 +50,13 @@ class BridgeService : Service() {
 
         fun refreshNotification(context: Context) {
             if (!BridgeServicePolicy.canRefreshNotification(mutableRuntimeState.value)) return
-            context.startService(
-                Intent(context, BridgeService::class.java).setAction(ACTION_REFRESH),
-            )
+            try {
+                context.startService(
+                    Intent(context, BridgeService::class.java).setAction(ACTION_REFRESH),
+                )
+            } catch (error: Exception) {
+                Log.w(TAG, "foreground notification refresh failed: ${error.javaClass.simpleName}")
+            }
         }
 
         fun notificationChannelId(context: Context): String =

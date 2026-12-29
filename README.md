@@ -22,7 +22,7 @@ root to open FluxDown's `ExternalDownloadActivity` directly.
 
 - Listens only on `127.0.0.1:17800`; it never binds to Wi-Fi or the LAN.
 - Uses a 256-bit random bearer token for authenticated endpoints.
-- Validates each whole batch before launch. Extension uploads and batches of 40 or more receive per-item status receipts, so a browser timeout cannot turn into a blind full-batch retry.
+- Validates each whole batch before launch. Extension batches and batches of 40 or more receive per-item launch receipts, not download confirmations.
 - Reports actual listener startup, stop, and failure states in the UI without polling.
 - Shows the latest interface request and handoff result from process-local events.
 - Updates access tokens in place without restarting the listener.
@@ -32,7 +32,7 @@ root to open FluxDown's `ExternalDownloadActivity` directly.
   visibility, and opening the app does not request notification permission again.
 - Lets you copy the address and token on the home screen without revealing the token. Resetting it requires confirmation in Settings.
 - Can restore the service after reboot when the user has enabled it.
-- Uses a single [Miuix](https://github.com/compose-miuix-ui/miuix) control page with dark mode and optional Android dynamic colors.
+- Uses a pure official [Material 3 Expressive](https://m3.material.io/) control page with dark mode and optional Android dynamic colors.
 - Uses a pure Kotlin Android implementation with no JNI or native-ABI matrix.
 - Keeps FluxDown and the browser extension unchanged, so it does not add a
   second update-maintenance surface for either project.
@@ -51,18 +51,17 @@ Root is used only to launch FluxDown's exported intent without Chromium's
 custom-protocol confirmation. The bridge does not request root for its HTTP
 server or notification handling.
 
-The UI pins Miuix **0.9.5-rc06**, the latest Maven Central preview. `miuix-ui`,
-`miuix-icons-symbol-android`, and `miuix-preference` use the same version. The
-repository uses Compose BOM **2026.12.00**, `org.json:json` **20260814**, and
-Gradle Wrapper **9.9.3**. Miuix has no `0.9.5` final build on Maven Central yet;
-this is an intentional release-candidate dependency.
+The UI uses official **Material 3 Expressive** via Compose BOM **2026.12.00**
+(`androidx.compose.material3:material3:1.5.0`) and
+`androidx.compose.material:material-icons-extended:1.7.8`. The repository also
+uses `org.json:json` **20260814** and Gradle Wrapper **9.9.3**.
 
 ## Quick start
 
 1. Install FluxDown for Android and the FluxDown browser extension.
 2. Install the bridge APK from [Releases](https://github.com/a268926268926-web/FluxDown-Bridge/releases)
    or build it from source.
-3. Open **FluxDown Bridge** and turn on **本机桥接**. Listening is not proof of a working handoff.
+3. Open **FluxDown Bridge** and turn on the home status switch (from “已暂停” to “正在监听”). Listening is not proof of a working handoff.
 4. Open **连接自检** to check the listener, token, Root access and FluxDown entry point. This may open a test link in FluxDown.
 5. Return to the home screen to copy the address and token.
 6. In the extension's remote-server settings, enter:
@@ -72,13 +71,15 @@ this is an intentional release-candidate dependency.
 7. Turn off the extension's **FluxDown custom protocol** option.
 8. Start a normal HTTP or HTTPS download and confirm that FluxDown opens directly.
 
-For per-item receipt polling of browser-intercepted downloads, use FluxDown
-extension [**v0.6.15-rc.1**](https://github.com/zerx-lab/FluxDown/releases/tag/v0.6.15-rc.1)
+For per-item receipt polling, use FluxDown extension
+[**v0.6.15-rc.1**](https://github.com/zerx-lab/FluxDown/releases/tag/v0.6.15-rc.1)
 or a newer build. The stable **v0.6.14** extension does not poll the bridge receipt
 API. Older builds still receive HTTP `202` for batches of 40 or more items, but
-report admission rather than final launch status. Polling covers automatic browser
-interception, not manual sends. With older builds or manual sends, check Bridge
-activity and FluxDown after a timeout before deciding whether to retry.
+report admission rather than final launch status. RC source excerpts also track
+manual batches with receipts in `notifyOnly` mode (no automatic fallback),
+though live browser verification of the RC extension is still pending. After a
+timeout or uncertain outcome, check Bridge activity and FluxDown before
+deciding whether to retry.
 
 If the OEM stops foreground services in the background, set FluxDown Bridge to
 **Unrestricted** under Android battery settings.
@@ -168,6 +169,11 @@ After v2.0.0, extension batches and batches of 40 or more items return `202`
 after validation. Admission is **not** a successful launch. Clients can poll the
 returned `transactionIds`; with older extensions check Bridge history and
 FluxDown before retrying. Receipts live only in the running listener.
+A cold start can delay the next link by up to three extra seconds. Even a
+successful launch can leave a link missing from the confirmation screen.
+Compare the actual links, not just the count. Only byte-identical asynchronous
+retries during delivery or within a minute of completion reuse the original
+receipts. Do not blindly resubmit after a timeout or restart.
 
 Minimal request:
 
@@ -258,10 +264,15 @@ to list the service in Active apps. Bridge does not stop its listener in respons
 
 Exclude Bridge from third-party freezing rules first. A frozen process may still
 be marked as a foreground service with an open port while being unable to answer
-requests. Distinguish notification permission, process freezing, and extension
-worker failures instead of assuming visible notifications are universally
-required. Validate channel-hiding behavior separately on other Android versions
-and ROMs.
+requests. Distinguish notification permission, channel importance, process
+freezing, and extension-worker failures; validate channel-hiding behavior on other
+Android versions and ROMs. In a user-provided notification-shade screenshot from
+2026-12-24, a grouped **FluxDown** notification shows two `下载完成` entries; an
+**Android 系统** card separately names FluxDown Bridge and warns of possible
+battery impact. That is not Bridge's foreground notification or a battery
+measurement. The screenshot does not establish which permission or channel
+setting hid the Bridge notification or whether its listener answered requests.
+See the [architecture field note](docs/ARCHITECTURE.md#field-note-notification-drawer-user-screenshot-2026-12-24).
 
 For request-level diagnostics that contain no URLs, cookies, tokens, or bodies,
 per-request entries are opt-in at DEBUG so normal operation does not write one

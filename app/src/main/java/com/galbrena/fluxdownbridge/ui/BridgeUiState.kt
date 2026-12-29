@@ -107,6 +107,11 @@ internal fun dispatchLabel(result: BridgeDispatchResult): String = when (result.
     } else {
         "交接失败，请检查 Root 和 FluxDown"
     }
+    BridgeDispatchOutcome.LAUNCH_UNCERTAIN -> if (result.sent > 0) {
+        "已交接 ${result.sent}/${result.total} 项，后续结果不确定，请先检查 FluxDown"
+    } else {
+        "交接结果不确定，请先检查 FluxDown，勿盲目重试"
+    }
 }
 
 internal val RequestKind?.label: String

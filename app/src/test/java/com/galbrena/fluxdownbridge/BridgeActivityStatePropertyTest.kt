@@ -353,6 +353,10 @@ class BridgeActivityStatePropertyTest {
             dispatchResult(BridgeDispatchOutcome.LAUNCH_FAILED, 0, 3) to "交接失败，请检查 Root 和 FluxDown",
             dispatchResult(BridgeDispatchOutcome.LAUNCH_FAILED, 1, 3) to "已交接 1/3 项，交接中断",
             dispatchResult(BridgeDispatchOutcome.LAUNCH_FAILED, 2, 5) to "已交接 2/5 项，交接中断",
+            dispatchResult(BridgeDispatchOutcome.LAUNCH_UNCERTAIN, 0, 0) to "交接结果不确定，请先检查 FluxDown，勿盲目重试",
+            dispatchResult(BridgeDispatchOutcome.LAUNCH_UNCERTAIN, 0, 3) to "交接结果不确定，请先检查 FluxDown，勿盲目重试",
+            dispatchResult(BridgeDispatchOutcome.LAUNCH_UNCERTAIN, 1, 3) to "已交接 1/3 项，后续结果不确定，请先检查 FluxDown",
+            dispatchResult(BridgeDispatchOutcome.LAUNCH_UNCERTAIN, 2, 5) to "已交接 2/5 项，后续结果不确定，请先检查 FluxDown",
         )
         assertEquals(
             "fixed dispatch label table must cover every outcome",
@@ -377,7 +381,7 @@ class BridgeActivityStatePropertyTest {
             val total = random.nextInt(12)
             val sent = when (outcome) {
                 BridgeDispatchOutcome.SENT -> random.nextInt(12)
-                BridgeDispatchOutcome.LAUNCH_FAILED -> random.nextInt(total + 1)
+                BridgeDispatchOutcome.LAUNCH_FAILED, BridgeDispatchOutcome.LAUNCH_UNCERTAIN -> random.nextInt(total + 1)
                 else -> random.nextInt(4)
             }
             val sample = BridgeDispatchResult(
@@ -393,6 +397,9 @@ class BridgeActivityStatePropertyTest {
                 BridgeDispatchOutcome.LAUNCH_FAILED ->
                     if (sent > 0) "已交接 $sent/$total 项，交接中断"
                     else "交接失败，请检查 Root 和 FluxDown"
+                BridgeDispatchOutcome.LAUNCH_UNCERTAIN ->
+                    if (sent > 0) "已交接 $sent/$total 项，后续结果不确定，请先检查 FluxDown"
+                    else "交接结果不确定，请先检查 FluxDown，勿盲目重试"
             }
             val actual = dispatchLabel(sample)
             assertTrue("generated dispatch label for $sample must not be blank", actual.isNotBlank())

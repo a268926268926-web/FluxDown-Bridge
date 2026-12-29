@@ -92,6 +92,32 @@ class BridgeServerBoundaryPropertyTest {
     }
 
     @Test
+    fun unsupportedTransferEncodingConflictingHeadersAndMalformedLinesAreRejected() {
+        val payload = """{"url":"https://example.test/bad-headers"}""".toByteArray(StandardCharsets.UTF_8)
+        val cases = listOf(
+            "transfer-encoding chunked" to "POST /download HTTP/1.1\r\nHost: localhost\r\nX-FluxDown-Token: $token\r\nTransfer-Encoding: chunked\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n",
+            "conflicting duplicate token" to "POST /download HTTP/1.1\r\nHost: localhost\r\nX-FluxDown-Token: $token\r\nX-FluxDown-Token: other\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n",
+            "conflicting duplicate origin" to "POST /download HTTP/1.1\r\nHost: localhost\r\nOrigin: https://a.test\r\nOrigin: https://b.test\r\nX-FluxDown-Token: $token\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n",
+            "control char in origin" to "POST /download HTTP/1.1\r\nHost: localhost\r\nOrigin: https://a.test\rX-Evil: 1\r\nX-FluxDown-Token: $token\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n",
+            "leading control char in header value" to "POST /download HTTP/1.1\r\nHost: localhost\r\nX-Custom: \u0001ok\r\nX-FluxDown-Token: $token\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n",
+            "whitespace before colon" to "POST /download HTTP/1.1\r\nHost: localhost\r\nX-FluxDown-Token : $token\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n",
+            "invalid header name char" to "POST /download HTTP/1.1\r\nHost: localhost\r\nBad(Name): value\r\nX-FluxDown-Token: $token\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n",
+            "bad http version" to "POST /download HTTP/2.0\r\nHost: localhost\r\nX-FluxDown-Token: $token\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n",
+            "malformed header line" to "POST /download HTTP/1.1\r\nHost: localhost\r\nMalformedLine\r\nX-FluxDown-Token: $token\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n",
+        )
+        for ((label, head) in cases) {
+            val reply = fixture.exchange(head.toByteArray(StandardCharsets.ISO_8859_1) + payload)
+            assertBadRequestWithoutLaunch(reply, label)
+        }
+
+        // Legal interior HTAB in an optional header value must still be accepted.
+        val validWithHtab = "POST /download HTTP/1.1\r\nHost: localhost\r\nX-Note: a\tb\r\nX-FluxDown-Token: $token\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n"
+        val accepted = fixture.exchange(validWithHtab.toByteArray(StandardCharsets.ISO_8859_1) + payload)
+        assertEquals(200, accepted.status)
+        assertEquals(1, fixture.launches.size)
+    }
+
+    @Test
     fun headerAndBodyBoundariesPreserveCoalescedBytesAndUtf8() {
         val name = "测试é+%&.zip"
         val payload = JSONObject().put("url", "ftp://example.test/file").put("filename", name).toString().toByteArray()

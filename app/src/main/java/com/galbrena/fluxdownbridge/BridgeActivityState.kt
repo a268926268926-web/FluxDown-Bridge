@@ -29,7 +29,7 @@ internal data class BridgeDispatchResult(
     val total: Int = 0,
 )
 
-internal enum class BridgeDispatchOutcome { SENT, AUTH_FAILED, INVALID_REQUEST, LAUNCH_FAILED }
+internal enum class BridgeDispatchOutcome { SENT, AUTH_FAILED, INVALID_REQUEST, LAUNCH_FAILED, LAUNCH_UNCERTAIN }
 
 /** Bounded process-local history, without URLs, credentials, or launcher output. */
 internal object BridgeActivityState {

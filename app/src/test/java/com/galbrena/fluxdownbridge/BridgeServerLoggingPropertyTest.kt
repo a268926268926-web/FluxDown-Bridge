@@ -57,19 +57,23 @@ class BridgeServerLoggingPropertyTest {
 
     @Test
     fun enabledRequestLoggingDoesNotBlockACompletedDownloadReply() {
+        val logs = mutableListOf<String>()
+        val secretToken = "logging-token-sentinel-9a8b"
+        val secretUrl = "https://example.test/secret-payload-7c6d.zip"
+        val secretFilename = "secret-name-5e4f.zip"
         val server = BridgeServer.withRequestLogger(
-            token = "logging-token",
+            token = secretToken,
             launcher = { RootLauncher.Result(0, "OK") },
             requestLoggerEnabled = { true },
-            requestLogger = {},
+            requestLogger = logs::add,
         )
         try {
             server.start(0)
-            val payload = "{\"url\":\"https://example.test/logging.zip\"}"
+            val payload = """{"url":"$secretUrl","filename":"$secretFilename"}"""
                 .toByteArray(StandardCharsets.UTF_8)
             val request = buildString {
                 append("POST /download HTTP/1.1\r\nHost: localhost\r\n")
-                append("X-FluxDown-Token: logging-token\r\n")
+                append("X-FluxDown-Token: $secretToken\r\n")
                 append("Content-Length: ").append(payload.size)
                     .append("\r\nConnection: close\r\n\r\n")
             }.toByteArray(StandardCharsets.US_ASCII)
@@ -84,6 +88,12 @@ class BridgeServerLoggingPropertyTest {
                 assertEquals(200, reply.status)
                 assertTrue(reply.body.contains("\"message\":\"sent to FluxDown\""))
             }
+            assertEquals(1, logs.size)
+            val line = logs.single()
+            assertTrue(line, line.contains("method=POST path=/download status=200"))
+            assertTrue("log leaked token", !line.contains(secretToken))
+            assertTrue("log leaked URL", !line.contains(secretUrl))
+            assertTrue("log leaked filename", !line.contains(secretFilename))
         } finally {
             server.stop()
         }

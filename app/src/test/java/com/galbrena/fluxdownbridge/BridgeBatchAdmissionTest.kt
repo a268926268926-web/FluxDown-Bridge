@@ -4,6 +4,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -135,6 +137,52 @@ class BridgeBatchAdmissionTest {
     }
 
     @Test
+    fun replayWindowStartsAtCompletionAndDoesNotExtendOnLookupAtCapacity() {
+        var now = 0L
+        val receipts = BridgeDeliveryReceipts { now }
+        val original = checkNotNull(receipts.admit("body", 2)).batch
+        receipts.sent(original)
+        now += TimeUnit.MINUTES.toNanos(31)
+        assertEquals(original.ids, receipts.admit("body", 2)?.batch?.ids)
+        receipts.finish(original, "uncertain")
+
+        val live = List(BridgeDeliveryReceipts.MAX_LIVE_BATCHES) { i ->
+            checkNotNull(receipts.admit("other-$i", 1)).batch
+        }
+        now += TimeUnit.SECONDS.toNanos(60) - 1
+        val replay = checkNotNull(receipts.admit("body", 2))
+        assertFalse(replay.fresh)
+        assertEquals(original.ids, replay.batch.ids)
+        assertEquals(listOf("accepted", "uncertain"), replay.batch.ids.map(receipts::status))
+
+        now++
+        assertNull(receipts.admit("body", 2)) // A new delivery now requires a free slot.
+        receipts.sent(live.first())
+        receipts.finish(live.first(), null)
+        val next = checkNotNull(receipts.admit("body", 2))
+        assertTrue(next.fresh)
+        assertNotEquals(original.ids, next.batch.ids)
+        assertEquals(listOf("pending", "pending"), next.batch.ids.map(receipts::status))
+        assertEquals(listOf("accepted", "uncertain"), original.ids.map(receipts::status))
+    }
+
+    @Test
+    fun evictingAnOldReceiptCannotBreakAnActiveReplayOfTheSameBody() {
+        var now = 0L
+        val receipts = BridgeDeliveryReceipts { now }
+        val old = checkNotNull(receipts.admit("body", 1024)).batch
+        receipts.finish(old, "failed")
+        now += TimeUnit.MINUTES.toNanos(1)
+        val active = checkNotNull(receipts.admit("body", 1024)).batch
+        repeat(3) { checkNotNull(receipts.admit("other-$it", 1024)) }
+        assertEquals("unknown", receipts.status(old.ids.first()))
+        val retry = checkNotNull(receipts.admit("body", 1024))
+        assertFalse(retry.fresh)
+        assertEquals(active.ids, retry.batch.ids)
+        assertEquals("pending", receipts.status(active.ids.last()))
+    }
+
+    @Test
     fun completedReceiptsExpireAndTheBoundedCacheEvictsOnlySettledBatches() {
         var nowNanos = 0L
         val receipts = BridgeDeliveryReceipts { nowNanos }
@@ -161,6 +209,80 @@ class BridgeBatchAdmissionTest {
         receipts.finish(active[0], null)
         nowNanos += TimeUnit.MINUTES.toNanos(30)
         assertEquals("unknown", receipts.status(active[0].ids[0]))
+    }
+
+    @Test
+    fun rejectedAdmissionDoesNotEvictExistingCompletedReceipts() {
+        var now = 0L
+        val receipts = BridgeDeliveryReceipts { now }
+        val old = checkNotNull(receipts.admit("old", 1024)).batch
+        receipts.sent(old)
+        receipts.finish(old, "failed")
+        now += TimeUnit.SECONDS.toNanos(61)
+        repeat(3) { index -> checkNotNull(receipts.admit("active-$index", 1024)) }
+
+        assertNull(receipts.admit("too-large", 1025))
+        assertEquals("accepted", receipts.status(old.ids[0]))
+        assertEquals("failed", receipts.status(old.ids[1]))
+    }
+
+    @Test
+    fun finishingABatchTwiceOnlyReleasesCapacityOnce() {
+        val receipts = BridgeDeliveryReceipts { 0L }
+        val batches = List(BridgeDeliveryReceipts.MAX_LIVE_BATCHES) { index ->
+            checkNotNull(receipts.admit("b-$index", 1)).batch
+        }
+        assertNull(receipts.admit("overflow", 1))
+        assertTrue(receipts.finish(batches.first(), "failed"))
+        assertFalse(receipts.finish(batches.first(), "uncertain"))
+        assertEquals("failed", receipts.status(batches.first().ids.single()))
+        assertTrue(checkNotNull(receipts.admit("replacement", 1)).fresh)
+        assertNull(receipts.admit("still-full", 1))
+    }
+
+    @Test
+    fun finishingFinalItemAtomicallyMarksSentAndReleasesCapacity() {
+        val receipts = BridgeDeliveryReceipts { 0L }
+        val batches = List(BridgeDeliveryReceipts.MAX_LIVE_BATCHES) { index ->
+            checkNotNull(receipts.admit("batch-$index", 1)).batch
+        }
+        assertNull(receipts.admit("overflow", 1))
+        val target = batches.first()
+        assertEquals("pending", receipts.status(target.ids.single()))
+        assertTrue(receipts.finish(target, null, markSent = true))
+        assertFalse(receipts.finish(target, "failed", markSent = true))
+        assertEquals("accepted", receipts.status(target.ids.single()))
+        assertEquals(1, target.sent)
+        assertTrue(checkNotNull(receipts.admit("after-finish", 1)).fresh)
+        assertNull(receipts.admit("full-again", 1))
+    }
+
+    @Test
+    fun synchronousTimeoutReportsUncertainOutcomeAndCode() {
+        fixture.failAt = 1
+        fixture.failureCode = 124
+        val single = fixture.request(
+            "/download",
+            "batch-admission-token",
+            """{"url":"https://example.test/sync-timeout.zip"}""",
+        )
+        assertEquals(400, single.status)
+        assertEquals("launch_uncertain", single.json().getString("code"))
+        assertEquals(BridgeDispatchOutcome.LAUNCH_UNCERTAIN, BridgeActivityState.snapshot.value.lastResult?.outcome)
+
+        fixture.reset()
+        fixture.failAt = 2
+        fixture.failureCode = 124
+        val batch = fixture.request(
+            "/download/batch",
+            "batch-admission-token",
+            """{"items":[{"url":"https://example.test/s1.zip"},{"url":"https://example.test/s2.zip"}]}""",
+        )
+        assertEquals(400, batch.status)
+        assertEquals(1, batch.json().getInt("sent"))
+        assertEquals(2, batch.json().getInt("failedIndex"))
+        assertEquals("launch_uncertain", batch.json().getString("code"))
+        assertEquals(BridgeDispatchOutcome.LAUNCH_UNCERTAIN, BridgeActivityState.snapshot.value.lastResult?.outcome)
     }
 
     private fun awaitLastStatus(ids: JSONArray, expected: String) {

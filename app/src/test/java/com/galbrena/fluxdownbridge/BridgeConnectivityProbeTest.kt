@@ -82,7 +82,23 @@ class BridgeConnectivityProbeTest {
             }
             add(
                 "ping success with wrong message" to
-                    rawHttpResponse("HTTP/1.1 200 OK", """{"success":true,"message":"ready"}"""),
+                    rawHttpResponse("HTTP/1.1 200 OK", """{"success":true,"message":"ready","app":"FluxDown Android Bridge"}"""),
+            )
+            add(
+                "ping missing app identity" to
+                    rawHttpResponse("HTTP/1.1 200 OK", """{"success":true,"message":"pong"}"""),
+            )
+            add(
+                "ping wrong app identity" to
+                    rawHttpResponse("HTTP/1.1 200 OK", """{"success":true,"message":"pong","app":"Other App"}"""),
+            )
+            add(
+                "ping oversized cumulative headers" to buildString {
+                    append("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n")
+                    repeat(4) { append("X-Pad-$it: ").append("a".repeat(9 * 1024)).append("\r\n") }
+                    val pong = """{"success":true,"message":"pong","app":"FluxDown Android Bridge"}"""
+                    append("Content-Length: ").append(pong.length).append("\r\n\r\n").append(pong)
+                }.toByteArray(Charsets.US_ASCII),
             )
             add(
                 "ping oversized body" to
@@ -92,7 +108,7 @@ class BridgeConnectivityProbeTest {
                 add("ping with $label status line" to rawHttpResponse(statusLine, """{"success":true}"""))
             }
             add("ping with malformed header" to BAD_HEADER_PING)
-            val pong = """{"success":true,"message":"pong"}"""
+            val pong = """{"success":true,"message":"pong","app":"FluxDown Android Bridge"}"""
             for (length in listOf("+${pong.length}", "0\r\nContent-Length: ${pong.length}", "${pong.length + 1}")) {
                 add("bad ping framing $length" to "HTTP/1.1 200 OK\r\nContent-Length: $length\r\n\r\n$pong".toByteArray())
             }
@@ -266,16 +282,108 @@ class BridgeConnectivityProbeTest {
                 add(configuredToken + "+suffix")
                 add("+" + configuredToken)
             }
-            for (candidate in mismatches) {
+            mismatches.forEachIndexed { index, candidate ->
                 assertTrue("candidate must differ from configured token", candidate != configuredToken)
                 assertEquals(
-                    "candidate=${candidate.take(24)}",
+                    "candidateIndex=$index length=${candidate.length}",
                     BridgeConnectivityProbe.Result.TOKEN_MISMATCH,
                     BridgeConnectivityProbe.check(candidate, probeServer.localPort),
                 )
             }
         } finally {
             probeServer.stop()
+        }
+    }
+
+    @Test
+    fun slowDripAcrossHeaderOrBodyRespectsTotalDeadline() {
+        val budgetMs = 400L
+        val budgetNanos = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(budgetMs)
+        val pong = """{"success":true,"message":"pong","app":"FluxDown Android Bridge"}"""
+
+        // 1. Overlong status line maps to INVALID_RESPONSE (not LISTENER_UNAVAILABLE).
+        val overlong = "HTTP/1.1 200 " + "x".repeat(20 * 1024) + "\r\nContent-Length: 2\r\n\r\n{}"
+        ScriptedResponder(listOf(ScriptedReply.Bytes(overlong.toByteArray(Charsets.US_ASCII)))).use { responder ->
+            assertEquals(
+                BridgeConnectivityProbe.Result.INVALID_RESPONSE,
+                BridgeConnectivityProbe.check("probe-token", responder.port),
+            )
+        }
+
+        // 2. Delay right before the status-line newline must still tighten header soTimeout.
+        assertTimesOutWithinBudget("status-line tail delay", budgetNanos, budgetMs) { out ->
+            out.write("HTTP/1.1 200 OK\r".toByteArray(Charsets.US_ASCII))
+            out.flush()
+            Thread.sleep(250)
+            out.write("\nContent-Length: ${pong.length}\r\n\r\n".toByteArray(Charsets.US_ASCII))
+            out.flush()
+            Thread.sleep(300)
+        }
+
+        // 3. Slow chunked body after fast headers must hit the same deadline.
+        assertTimesOutWithinBudget("slow body drip", budgetNanos, budgetMs) { out ->
+            out.write("HTTP/1.1 200 OK\r\nContent-Length: ${pong.length}\r\n\r\n".toByteArray(Charsets.US_ASCII))
+            out.flush()
+            for (byte in pong.toByteArray(Charsets.UTF_8)) {
+                out.write(byte.toInt())
+                out.flush()
+                Thread.sleep(40)
+            }
+        }
+
+        // 4. Budget is shared across /ping and /api/v1/info (250ms + 250ms > 400ms).
+        val twoStep = ServerSocket(0, 2, InetAddress.getByName("127.0.0.1"))
+        val worker = thread(isDaemon = true) {
+            runCatching {
+                repeat(2) { step ->
+                    twoStep.accept().use { socket ->
+                        readRequest(socket)
+                        Thread.sleep(250)
+                        val body = if (step == 0) pong else """{"success":true,"message":"ready"}"""
+                        socket.getOutputStream().apply {
+                            write(rawHttpResponse("HTTP/1.1 200 OK", body))
+                            flush()
+                        }
+                    }
+                }
+            }
+        }
+        try {
+            val started = System.nanoTime()
+            val result = BridgeConnectivityProbe.check("probe-token", twoStep.localPort, budgetNanos)
+            val elapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+            assertEquals("shared deadline must fail", BridgeConnectivityProbe.Result.LISTENER_UNAVAILABLE, result)
+            assertTrue("shared deadline exceeded budget: ${elapsedMs}ms", elapsedMs < 850)
+        } finally {
+            runCatching { twoStep.close() }
+            worker.join(2_000)
+        }
+    }
+
+    private fun assertTimesOutWithinBudget(
+        label: String,
+        budgetNanos: Long,
+        budgetMs: Long,
+        respond: (java.io.OutputStream) -> Unit,
+    ) {
+        val serverSocket = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val worker = thread(isDaemon = true) {
+            runCatching {
+                serverSocket.accept().use { socket ->
+                    readRequest(socket)
+                    respond(socket.getOutputStream())
+                }
+            }
+        }
+        try {
+            val started = System.nanoTime()
+            val result = BridgeConnectivityProbe.check("probe-token", serverSocket.localPort, budgetNanos)
+            val elapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+            assertEquals(label, BridgeConnectivityProbe.Result.LISTENER_UNAVAILABLE, result)
+            assertTrue("$label exceeded ${budgetMs}ms budget: ${elapsedMs}ms", elapsedMs < 850)
+        } finally {
+            runCatching { serverSocket.close() }
+            worker.join(2_000)
         }
     }
 }
@@ -314,7 +422,7 @@ private val MALFORMED_STATUS_LINES = listOf(
 )
 
 private val VALID_PING_REPLY =
-    rawHttpResponse("HTTP/1.1 200 OK", """{"success":true,"message":"pong"}""")
+    rawHttpResponse("HTTP/1.1 200 OK", """{"success":true,"message":"pong","app":"FluxDown Android Bridge","version":"2.0.0"}""")
 private val VALID_INFO_REPLY =
     rawHttpResponse("HTTP/1.1 200 OK", """{"success":true,"message":"ready"}""")
 private val BAD_HEADER_PING =

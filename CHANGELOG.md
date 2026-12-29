@@ -2,18 +2,38 @@
 
 All notable changes are documented here.
 
-## [Unreleased]
+## [2.1.0] - 2026-12-29
 
 - Return per-item receipts for extension batches and batches of at least 40
   items. FluxDown extension v0.6.15-rc.1 polls `/download/status` for automatic
   browser interceptions; the stable v0.6.14 extension does not.
 - Retries with the same asynchronous body reuse its receipt IDs during execution
   and for one minute after completion.
-- Keep listener checks and receipt queries responsive when all 12 handoff
-  slots are occupied. Limit batches to 1,024 items and refuse new work if no
-  receipt capacity remains.
-- Update the Chinese setup guide for the Miuix home screen, add a six-screen
-  emulator navigation check, and verify signed draft assets before publication.
+- Let up to 12 asynchronous batches take turns without tying up HTTP slots
+  after the reply. Keep each batch ordered, limit it to 1,024 items and reject
+  new batches when delivery or receipt capacity is full.
+- Reuse an HTTP worker for serial submissions while allowing concurrent
+  downloads to occupy separate slots.
+- Space launches across requests and allow extra time after an Android cold
+  start. This can delay the next link; a launch receipt is still not proof
+  that FluxDown added it. Treat an Activity Manager timeout as uncertain, and
+  parse `Status: timeout` / `LaunchState: COLD` during streaming drain so output
+  truncation past 64 KiB cannot mask them.
+- Make receipt admission check reclaimable capacity before evicting settled
+  batches, make batch completion idempotent and publish activity counts before
+  terminal receipts, and mark ambiguous synchronous launch failures as
+  `LAUNCH_UNCERTAIN` (`code: "launch_uncertain"`).
+- Harden `BridgeConnectivityProbe` (`/ping` `app` identity, 32 KiB cumulative
+  header limit, 4-second total deadline) and reject `Transfer-Encoding`,
+  conflicting duplicate key headers, control characters, and malformed header
+  lines with `400`.
+- Recompute and correct the 2026-12-24 foreground differential benchmark row
+  from the archived logs.
+- Replace Miuix with pure official Material 3 Expressive (`material3:1.5.0`,
+  `material-icons-extended:1.7.8`), including segmented lists, flexible top
+  app bar, expressive motion and shapes, dark launch theme, and narrow/large-font
+  stacking. Disable plain-text token selection copy so clipboard copies keep the
+  API 33+ sensitive flag.
 
 ## [2.0.0] - 2026-12-20
 

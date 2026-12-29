@@ -32,6 +32,7 @@ class BridgeLifecyclePropertyTest {
         path: String,
         tokenValue: String? = null,
         body: String? = null,
+        extension: Boolean = false,
     ): Pair<Int, JSONObject> {
         Socket(loopback, port).use { socket ->
             socket.soTimeout = 4_000
@@ -40,6 +41,7 @@ class BridgeLifecyclePropertyTest {
                 append(method).append(' ').append(path).append(" HTTP/1.1\r\n")
                 append("Host: localhost\r\n")
                 if (tokenValue != null) append("X-FluxDown-Token: ").append(tokenValue).append("\r\n")
+                if (extension) append("X-FluxDown-Client: extension\r\n")
                 append("Content-Length: ").append(payload.size).append("\r\n")
                 append("Connection: close\r\n\r\n")
             }.toByteArray(StandardCharsets.US_ASCII)
@@ -407,6 +409,206 @@ class BridgeLifecyclePropertyTest {
             release.countDown()
             server.stop()
             sockets.forEach { it.close() }
+            BridgeActivityState.reset()
+        }
+    }
+
+    @Test
+    fun saturatedAsyncBatchesLeaveRoomForReplayStatusAndSingleDownloads() {
+        val release = CountDownLatch(1)
+        val entered = CountDownLatch(1)
+        val launches = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val server = BridgeServer(token) { uri ->
+            launches.add(uri)
+            if (!uri.contains("urgent")) {
+                entered.countDown()
+                release.await(10, TimeUnit.SECONDS)
+            }
+            RootLauncher.Result(0, "OK")
+        }
+        try {
+            server.start(0)
+            fun batch(i: Int) = requestJson(server.localPort, "POST", "/download/batch", token,
+                """{"items":[{"url":"https://example.test/b$i"}]}""", extension = true)
+            val ids = List(12) { i ->
+                val (code, json) = batch(i)
+                assertEquals(202, code)
+                json.getJSONObject("data").getJSONArray("transactionIds").getString(0)
+            }
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            val query = JSONObject().put("transactionIds", JSONArray(ids)).toString()
+            fun lookup() = requestJson(server.localPort, "POST", "/download/status", token, query)
+                .second.getJSONObject("data").getJSONObject("statuses")
+            assertTrue(lookup().let { states -> ids.all { states.getString(it) == "pending" } })
+            val (code, reply) = batch(0)
+            assertEquals(202, code)
+            assertEquals(ids.first(), reply.getJSONObject("data").getJSONArray("transactionIds").getString(0))
+            assertEquals(503, batch(12).first)
+            assertEquals(200, requestJson(server.localPort, "POST", "/download", token,
+                """{"url":"https://example.test/urgent"}""").first)
+            release.countDown()
+            awaitUntil("all admitted batches should finish") {
+                lookup().let { states -> ids.all { states.getString(it) == "accepted" } }
+            }
+            assertEquals(13, launches.size)
+            assertEquals(13, launches.toSet().size)
+            assertEquals(202, batch(12).first)
+            awaitUntil("the rejected batch must not have a phantom receipt") { launches.size == 14 }
+        } finally {
+            release.countDown()
+            server.stop()
+            BridgeActivityState.reset()
+        }
+    }
+
+    @Test
+    fun batchesTakeTurnsAndAnAmbiguousFailureStopsOnlyItsOwnSuffix() {
+        val first = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val launches = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val server = BridgeServer(token) { uri ->
+            val name = decodeParam(uri).substringAfterLast('/')
+            launches.add(name)
+            if (name == "a0") {
+                first.countDown()
+                release.await(5, TimeUnit.SECONDS)
+            }
+            if (name == "b1") throw IOException("result lost")
+            RootLauncher.Result(0, "OK")
+        }
+        try {
+            server.start(0)
+            fun submit(group: String): List<String> {
+                val body = (0..2).joinToString(",", "{\"items\":[", "]}") {
+                    """{"url":"https://example.test/$group$it"}"""
+                }
+                val (code, reply) = requestJson(server.localPort, "POST", "/download/batch", token, body, true)
+                assertEquals(202, code)
+                val ids = reply.getJSONObject("data").getJSONArray("transactionIds")
+                return List(3) { ids.getString(it) }
+            }
+            val a = submit("a")
+            assertTrue(first.await(2, TimeUnit.SECONDS))
+            val b = submit("b")
+            val c = submit("c")
+            release.countDown()
+            val ids = a + b + c
+            val query = JSONObject().put("transactionIds", JSONArray(ids)).toString()
+            awaitUntil("healthy batches must keep making progress") {
+                val states = requestJson(server.localPort, "POST", "/download/status", token, query)
+                    .second.getJSONObject("data").getJSONObject("statuses")
+                ids.map { states.getString(it) } == listOf(
+                    "accepted", "accepted", "accepted", "accepted", "uncertain", "failed",
+                    "accepted", "accepted", "accepted",
+                )
+            }
+            assertEquals(b, submit("b"))
+            assertEquals(listOf("a0", "b0", "c0", "a1", "b1", "c1", "a2", "c2"), launches)
+            assertEquals(7L, BridgeActivityState.snapshot.value.sentCount)
+        } finally {
+            release.countDown()
+            server.stop()
+            BridgeActivityState.reset()
+        }
+    }
+
+    @Test
+    fun lostReplyAfterSideEffectIsNotAReasonToRelaunchAnUncertainItem() {
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val effects = AtomicInteger()
+        val server = BridgeServer(token) {
+            effects.incrementAndGet()
+            started.countDown()
+            release.await(5, TimeUnit.SECONDS)
+            RootLauncher.Result(124, "timed out")
+        }
+        val body = """{"items":[{"url":"https://example.test/first"},{"url":"https://example.test/second"}]}"""
+        try {
+            server.start(0)
+            Socket(loopback, server.localPort).use { socket ->
+                val request = "POST /download/batch HTTP/1.1\r\nX-FluxDown-Client: extension\r\n" +
+                    "X-FluxDown-Token: $token\r\nContent-Length: ${body.length}\r\n\r\n$body"
+                socket.getOutputStream().write(request.toByteArray())
+            }
+            assertTrue(started.await(2, TimeUnit.SECONDS))
+            fun submit() = requestJson(server.localPort, "POST", "/download/batch", token, body, extension = true)
+                .second.getJSONObject("data").getJSONArray("transactionIds")
+            val ids = submit()
+            fun lookup() = requestJson(server.localPort, "POST", "/download/status", token,
+                JSONObject().put("transactionIds", ids).toString()).second.getJSONObject("data").getJSONObject("statuses")
+            assertEquals("pending", lookup().getString(ids.getString(0)))
+            release.countDown()
+            awaitUntil("uncertain receipt") { lookup().getString(ids.getString(0)) == "uncertain" }
+            assertEquals("failed", lookup().getString(ids.getString(1)))
+            assertEquals(ids.toString(), submit().toString())
+            assertEquals(1, effects.get())
+            assertEquals(0L, BridgeActivityState.snapshot.value.sentCount)
+            server.stop()
+            server.start(0)
+            assertEquals("unknown", lookup().getString(ids.getString(0)))
+            assertEquals(1, effects.get())
+        } finally {
+            release.countDown()
+            server.stop()
+            BridgeActivityState.reset()
+        }
+    }
+
+    @Test
+    fun stopCancelsTheAsyncSuffixAndQueuedBatchesBeforeRestart() {
+        val nextStarted = CountDownLatch(1)
+        val launched = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val server = BridgeServer(token) { uri ->
+            launched.add(uri)
+            if (launched.size == 1) {
+                nextStarted.countDown()
+                CountDownLatch(1).await(5, TimeUnit.SECONDS)
+            }
+            RootLauncher.Result(0, "OK")
+        }
+        try {
+            server.start(0)
+            fun submit(key: String) = requestJson(server.localPort, "POST", "/download/batch", token,
+                """{"items":[{"url":"https://example.test/$key"},{"url":"https://example.test/tail"}]}""", true)
+            val id = submit("first").second.getJSONObject("data").getJSONArray("transactionIds").getString(0)
+            assertTrue(nextStarted.await(2, TimeUnit.SECONDS))
+            assertEquals(202, submit("queued").first)
+            server.stop()
+            server.start(0)
+            val lookup = requestJson(server.localPort, "POST", "/download/status", token, """{"transactionIds":["$id"]}""")
+            assertEquals("unknown", lookup.second.getJSONObject("data").getJSONObject("statuses").getString(id))
+            assertEquals(200, requestJson(server.localPort, "POST", "/download", token,
+                """{"url":"https://example.test/new"}""").first)
+            assertEquals(listOf("first", "new"), launched.map { decodeParam(it).substringAfterLast('/') })
+        } finally {
+            server.stop()
+            BridgeActivityState.reset()
+        }
+    }
+
+    @Test
+    fun batchAdmissionThresholdAndExtensionMarkerDoNotChangeSingleItemSemantics() {
+        val server = BridgeServer(token) { RootLauncher.Result(1, "denied") }
+        try {
+            server.start(0)
+            val item = """{"url":"https://example.test/item"}"""
+            for (n in listOf(39, 40)) {
+                val body = List(n) { item }.joinToString(",", "{\"items\":[", "]}")
+                for (marker in listOf(false, true)) {
+                    val (code, reply) = requestJson(server.localPort, "POST", "/download/batch", token, body, marker)
+                    if (n == 39 && !marker) {
+                        assertEquals(400, code)
+                        assertEquals(1, reply.getInt("failedIndex"))
+                    } else {
+                        assertEquals(202, code)
+                        assertEquals(n, reply.getJSONObject("data").getJSONArray("transactionIds").length())
+                    }
+                }
+            }
+            assertEquals(400, requestJson(server.localPort, "POST", "/download", token, item, extension = true).first)
+        } finally {
+            server.stop()
             BridgeActivityState.reset()
         }
     }

@@ -21,6 +21,58 @@ private val EXPECTED_FAILURE_MARKERS = listOf(
 
 class RootLauncherPropertyTest {
     @Test
+    fun coldStartProtectsOnlyTheNextLaunchAndAnAmTimeoutIsNotSuccess() {
+        var now = 0L
+        val gate = RootLauncher.LaunchGate({ now }, { now += it })
+        val attempts = mutableListOf<Pair<Long, Boolean>>()
+        fun launch(output: String) = gate.launch { wait ->
+            attempts.add(TimeUnit.NANOSECONDS.toMillis(now) to wait)
+            RootLauncher.Result(0, output)
+        }
+        assertTrue(launch("Status: ok\nLaunchState: COLD\nComplete").ok())
+        now += TimeUnit.MILLISECONDS.toNanos(100)
+        assertTrue(launch("OK").ok())
+        assertTrue(launch("OK").ok())
+        now += TimeUnit.SECONDS.toNanos(8)
+        assertTrue(launch("Status: ok\nLaunchState: WARM").ok())
+        assertTrue(launch("OK").ok())
+        assertEquals(listOf(0L to true, 3000L to false, 3250L to false, 11250L to true, 11500L to false), attempts)
+        now += TimeUnit.SECONDS.toNanos(8)
+        val timeout = launch("Status: timeout\nWaitTime: 10000\nComplete")
+        assertFalse(timeout.ok())
+        assertEquals(124, timeout.code)
+        assertEquals(6, attempts.size)
+    }
+
+    @Test
+    fun cancellationDuringColdGapSkipsTheCommandAndReleasesTheGate() {
+        val sleeping = CountDownLatch(1)
+        val attempts = java.util.concurrent.atomic.AtomicInteger()
+        var now = 0L
+        val gate = RootLauncher.LaunchGate({ now }) {
+            sleeping.countDown()
+            CountDownLatch(1).await(5, TimeUnit.SECONDS)
+        }
+        fun launch() = gate.launch {
+            attempts.incrementAndGet()
+            RootLauncher.Result(0, "LaunchState: COLD")
+        }
+        assertTrue(launch().ok())
+        val cancelled = thread(isDaemon = true) { launch() }
+        try {
+            assertTrue(sleeping.await(2, TimeUnit.SECONDS))
+        } finally {
+            cancelled.interrupt()
+            cancelled.join(2_000)
+        }
+        assertFalse(cancelled.isAlive)
+        assertEquals(1, attempts.get())
+        now = TimeUnit.SECONDS.toNanos(8)
+        assertTrue(launch().ok())
+        assertEquals(2, attempts.get())
+    }
+
+    @Test
     fun outputLargerThanPipeCapacityIsDrainedConcurrentlyAndBounded() {
         val emittedBytes = 2048 * 1024
         val result = runFixture("flood", emittedBytes.toString(), timeoutSeconds = 5)
@@ -51,6 +103,62 @@ class RootLauncherPropertyTest {
             assertTrue("retained output must stay bounded", result.output.length <= RootLauncher.MAX_OUTPUT_BYTES)
             assertFalse("late or split marker '$marker' must fail classification", result.ok())
         }
+    }
+
+    @Test
+    fun detectsLateTimeoutAndColdStateBeyondRetainedOutputAcrossChunks() {
+        val boundary = (RootLauncher.MAX_OUTPUT_BYTES / STREAM_CHUNK_BYTES + 1) * STREAM_CHUNK_BYTES
+        val timeoutMarker = "Status: timeout"
+        val timeoutSplit = timeoutMarker.length / 2
+        val timeoutResult = runFixture(
+            "late-line",
+            boundary.toString(),
+            timeoutMarker,
+            timeoutSplit.toString(),
+            timeoutSeconds = 5,
+        )
+        assertEquals(0, timeoutResult.code)
+        assertFalse("marker must lie past retained output", timeoutResult.output.contains(timeoutMarker))
+        assertTrue("late split timeout line must be flagged", timeoutResult.statusTimeout)
+        assertFalse("late timeout line must make ok() false", timeoutResult.ok())
+
+        var now = 0L
+        val gate = RootLauncher.LaunchGate({ now }, { now += it })
+        val gatedTimeout = gate.launch { timeoutResult }
+        assertEquals(124, gatedTimeout.code)
+        assertFalse(gatedTimeout.ok())
+
+        val coldMarker = "LaunchState: COLD"
+        val coldSplit = coldMarker.length / 2
+        val coldResult = runFixture(
+            "late-line",
+            boundary.toString(),
+            coldMarker,
+            coldSplit.toString(),
+            timeoutSeconds = 5,
+        )
+        assertEquals(0, coldResult.code)
+        assertFalse("cold marker must lie past retained output", coldResult.output.contains(coldMarker))
+        assertTrue("late split cold line must be flagged", coldResult.launchStateCold)
+        assertTrue(coldResult.ok())
+
+        now = 0L
+        val coldGate = RootLauncher.LaunchGate({ now }, { now += it })
+        assertTrue(coldGate.launch { coldResult }.ok())
+        var nextAtMillis = -1L
+        assertTrue(
+            coldGate.launch {
+                nextAtMillis = TimeUnit.NANOSECONDS.toMillis(now)
+                RootLauncher.Result(0, "OK")
+            }.ok(),
+        )
+        assertEquals(3_000L, nextAtMillis)
+
+        // Subprocess EOF without trailing newline must still finalize status lines.
+        val eofTimeout = runFixture("late-line-no-eof-nl", boundary.toString(), timeoutMarker, timeoutSplit.toString(), timeoutSeconds = 5)
+        assertEquals(0, eofTimeout.code)
+        assertTrue(eofTimeout.statusTimeout)
+        assertFalse(eofTimeout.ok())
     }
 
     @Test
@@ -190,6 +298,19 @@ object RootLauncherSubprocessFixture {
                 System.out.flush()
                 Thread.sleep(50)
                 System.out.write(marker, split, marker.size - split)
+                System.out.flush()
+                System.exit(0)
+            }
+            "late-line", "late-line-no-eof-nl" -> {
+                val marker = args[2].toByteArray(StandardCharsets.UTF_8)
+                val split = args[3].toInt()
+                writeRepeated('a'.code, args[1].toInt())
+                System.out.write('\n'.code)
+                System.out.write(marker, 0, split)
+                System.out.flush()
+                Thread.sleep(50)
+                System.out.write(marker, split, marker.size - split)
+                if (args[0] == "late-line") System.out.write("\r\nComplete\n".toByteArray(StandardCharsets.UTF_8))
                 System.out.flush()
                 System.exit(0)
             }

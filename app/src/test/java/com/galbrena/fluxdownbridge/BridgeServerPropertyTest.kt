@@ -166,8 +166,7 @@ class BridgeServerPropertyTest {
             val launchedUrls = fixture.launches.mapIndexed { index, handoff ->
                 val urlParam = protocolParams(handoff).toMap()["url"]
                 assertNotNull("$label launch $index missing url parameter", urlParam)
-                assertTrue("$label launch $index URL", decodeParam(urlParam!!) == urls[index])
-                urls[index]
+                decodeParam(urlParam!!)
             }
             assertEquals(label, urls.take(failIndex), launchedUrls)
 

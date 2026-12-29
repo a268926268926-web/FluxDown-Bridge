@@ -5,10 +5,11 @@ import java.util.concurrent.TimeUnit
 
 /** One listener lifetime. Never retain the submitted URLs, headers or credentials. */
 internal class BridgeDeliveryReceipts(private val now: () -> Long = System::nanoTime) {
-    private companion object {
-        const val MAX_RECEIPTS = 4096
-        val RETENTION = TimeUnit.MINUTES.toNanos(30)
-        val RETRY_WINDOW = TimeUnit.MINUTES.toNanos(1)
+    companion object {
+        const val MAX_LIVE_BATCHES = 12
+        private const val MAX_RECEIPTS = 4096
+        private val RETENTION = TimeUnit.MINUTES.toNanos(30)
+        private val RETRY_WINDOW = TimeUnit.MINUTES.toNanos(1)
     }
 
     internal class Batch(val fingerprint: String, count: Int) {
@@ -36,6 +37,7 @@ internal class BridgeDeliveryReceipts(private val now: () -> Long = System::nano
     private val batches = LinkedHashSet<Batch>()
     private val byId = HashMap<String, Batch>()
     private val byBody = HashMap<String, Batch>()
+    private var live = 0
 
     @Synchronized
     fun admit(fingerprint: String, count: Int): Admission? {
@@ -44,18 +46,29 @@ internal class BridgeDeliveryReceipts(private val now: () -> Long = System::nano
             val end = batch.finishedAt
             if (end == null || time - end < RETRY_WINDOW) return Admission(batch, false)
         }
-        val iterator = batches.iterator()
-        while (byId.size + count > MAX_RECEIPTS && iterator.hasNext()) {
-            val batch = iterator.next()
-            val end = batch.finishedAt ?: continue
-            if (time - end < RETRY_WINDOW) continue
-            iterator.remove()
-            batch.ids.forEach(byId::remove)
-            byBody.remove(batch.fingerprint, batch)
+        // A replay consumes no delivery capacity, even at saturation.
+        if (live >= MAX_LIVE_BATCHES) return null
+        if (byId.size + count > MAX_RECEIPTS) {
+            val needed = byId.size + count - MAX_RECEIPTS
+            var reclaimed = 0
+            val victims = ArrayList<Batch>()
+            for (batch in batches) {
+                val end = batch.finishedAt ?: continue
+                if (time - end < RETRY_WINDOW) continue
+                victims.add(batch)
+                reclaimed += batch.ids.size
+                if (reclaimed >= needed) break
+            }
+            if (reclaimed < needed) return null
+            for (batch in victims) {
+                batches.remove(batch)
+                batch.ids.forEach(byId::remove)
+                byBody.remove(batch.fingerprint, batch)
+            }
         }
-        if (byId.size + count > MAX_RECEIPTS) return null
         val batch = Batch(fingerprint, count)
         batches.add(batch)
+        live++
         byBody[fingerprint] = batch
         batch.ids.forEach { byId[it] = batch }
         return Admission(batch, true)
@@ -63,13 +76,18 @@ internal class BridgeDeliveryReceipts(private val now: () -> Long = System::nano
 
     @Synchronized
     fun sent(batch: Batch) {
+        if (batch.finishedAt != null) return
         batch.sent++
     }
 
     @Synchronized
-    fun finish(batch: Batch, failure: String?) {
+    fun finish(batch: Batch, failure: String?, markSent: Boolean = false): Boolean {
+        if (batch.finishedAt != null) return false
+        if (markSent) batch.sent++
         batch.failure = failure
         batch.finishedAt = now()
+        live--
+        return true
     }
 
     @Synchronized
