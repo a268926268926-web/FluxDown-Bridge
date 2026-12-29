@@ -4,11 +4,34 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- Secondary incoming stream, split cleanly at the merge for a true transparent gap -->
     <path
         android:fillColor="@android:color/transparent"
-        android:pathData="M54,35v32M43,56l11,11 11,-11M41,76h26"
-        android:strokeColor="#FFFFFFFF"
+        android:pathData="M71.00,33.20 C71.00,41.84 64.15,44.42 59.14,48.64"
+        android:strokeColor="#6CD3F5"
         android:strokeLineCap="round"
         android:strokeLineJoin="round"
-        android:strokeWidth="6" />
+        android:strokeWidth="5.2" />
+    <!-- Primary stream curving smoothly into the single delivery arrowhead -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M37.00,33.20 C37.00,46.80 54.00,45.40 54.00,59.00 L54.00,64.40"
+        android:strokeColor="#F0F8FC"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="5.2" />
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M45.60,56.00 L54.00,64.40 L62.40,56.00"
+        android:strokeColor="#F0F8FC"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="5.2" />
+    <!-- Equal-weight receiving base bar (width = arrowhead * phi = 27.2) -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M40.40,74.80 L67.60,74.80"
+        android:strokeColor="#6CD3F5"
+        android:strokeLineCap="round"
+        android:strokeWidth="5.2" />
 </vector>

@@ -2,6 +2,17 @@
 
 All notable changes are documented here.
 
+## [2.1.1] - 2026-12-29
+
+- Redesign the adaptive launcher icon (`ic_launcher_foreground` /
+  `ic_launcher_monochrome`) and status-bar notification icon (`ic_notification`)
+  around a dual-stream converging bridge arrow above an equal-weight receiving
+  bar, calibrated to golden-ratio proportions with a true transparent gap at
+  the merge point.
+- Lock the adaptive launcher background across API 31+ to the brand teal-blue
+  (`#134257`) so the icon stays clearly distinct from FluxDown; wallpaper-based
+  theming continues to use the `monochrome` layer on Android 13+.
+
 ## [2.1.0] - 2026-12-29
 
 - Return per-item receipts for extension batches and batches of at least 40
